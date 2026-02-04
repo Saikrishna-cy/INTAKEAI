@@ -1,0 +1,15 @@
+livekit
+livekit-protocol
+livekit-agents<1.0.0
+livekit-plugins-openai
+python-dotenv>=1.0.1
+supabase>=2.11.0
+psutil>=5.9.0
+sentence-transformers>=2.2.0
+torch>=2.6.0  # Fixed CVE-2025-32434 vulnerability
+numpy>=1.24.0,<2.0.0  # Fixed NumPy version conflict with pandas
+
+
+uvicorn
+fastapi
+requests

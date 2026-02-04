@@ -1,0 +1,30 @@
+services:
+- type: web
+  repo: https://github.com/HikaruHQ/convo-backend
+
+  # Change this to the path containing your Dockerfile
+  rootDir: .
+
+  name: convo-backend
+  runtime: image
+
+  # Free plan is not available for private services
+  plan: starter
+
+  # Environment variables are stored in a group
+  # created in the Render dashboard.
+  envVars:
+  - fromGroup: envvars
+  region: frankfurt
+
+  # 300s is the standard allowed maximum. Talk to render.com support if you need this increased.
+  maxShutdownDelaySeconds: 300
+
+
+  # Sane defaults
+  scaling:
+    minInstances: 1
+    maxInstances: 2
+    targetCPUPercent: 90
+    targetMemoryPercent: 90
+version: "1"
