@@ -11,7 +11,7 @@ from typing import Optional
 from datetime import datetime
 import logging
 import asyncio
-from collect.translation.background_translator import get_translation_service
+from convo_backend.collect.translation.background_translator import get_translation_service
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)

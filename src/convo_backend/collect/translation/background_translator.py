@@ -11,7 +11,7 @@ from datetime import datetime
 import os
 from supabase import create_client
 
-from collect.translation.question_translator import get_translator
+from convo_backend.collect.translation.question_translator import get_translator
 
 logger = logging.getLogger("background-translator")
 

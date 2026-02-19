@@ -13,9 +13,9 @@ from sentence_transformers import util
 import torch
 
 # Import our new embedding providers
-from src.embeddings.factory import EmbeddingProviderFactory
-from src.embeddings.config import EmbeddingConfig
-from src.embeddings.providers.base import EmbeddingProvider
+from convo_backend.embeddings.factory import EmbeddingProviderFactory
+from convo_backend.embeddings.config import EmbeddingConfig
+from convo_backend.embeddings.providers.base import EmbeddingProvider
 
 logger = logging.getLogger("universal-semantic-matcher")
 

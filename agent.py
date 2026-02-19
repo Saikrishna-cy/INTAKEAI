@@ -72,7 +72,7 @@ async def warmup_models() -> None:
                     logger.info("Using OpenAI embeddings - no preload needed")
                 else:
                     # Lazy import to avoid heavy work at module import time
-                    from analyze.semantic_matching.embedding_semantic_matcher_enhanced import preload_model
+                    from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_enhanced import preload_model
                     preload_model()
                     logger.info("Successfully preloaded enhanced semantic matcher model")
             except Exception as e:
@@ -376,7 +376,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             start_time = time.time()
             
             # Import matcher module
-            from analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
+            from convo_backend.analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
             
             # Build questions_for_matching using cached translations; translate only missing
             questions_for_matching = []

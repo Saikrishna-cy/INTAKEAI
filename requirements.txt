@@ -1,3 +1,5 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+
 livekit
 livekit-protocol
 livekit-agents<1.0.0
@@ -6,7 +8,7 @@ python-dotenv>=1.0.1
 supabase>=2.11.0
 psutil>=5.9.0
 sentence-transformers>=2.2.0
-torch>=2.6.0  # Fixed CVE-2025-32434 vulnerability
+torch==2.6.0+cpu  # CPU-only wheel to avoid CUDA package bloat in Fly images
 numpy>=1.24.0,<2.0.0  # Fixed NumPy version conflict with pandas
 
 

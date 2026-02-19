@@ -1,48 +1,70 @@
-# Python cache
+# Git / meta
+.git
+.github
+.gitignore
+
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
-*.so
+.pytest_cache/
+.coverage
+htmlcov/
 
-# Virtual environments
+# Virtual envs
+.venv/
 venv/
 env/
 ENV/
 
 # Environment files
 .env
-.env.local
-.env.production
-.env.staging
+.env.*
+!.env.example
 
-# Git
-.git/
-.gitignore
+# Caches (major size win)
+.cache/
+**/.cache
+pip-cache/
+**/pip-cache
+mypy_cache/
+ruff_cache/
 
-# Documentation
-README.md
-*.md
-docs/
+# Logs / temp
+*.log
+*.tmp
+*.temp
+.temp/
+tmp/
 
-# IDE
+# OS / IDE
+.DS_Store
+Thumbs.db
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# OS
-.DS_Store
-Thumbs.db
+# Node (if present anywhere)
+node_modules/
+**/node_modules
+dist/
+build/
+coverage/
 
-# Logs
-*.log
+# Data / artifacts (add your real dirs here)
+data/
+datasets/
+uploads/
+models/
+checkpoints/
 
-# Testing
-.pytest_cache/
-.coverage
-htmlcov/
+# DB files
+*.sqlite
+*.sqlite3
+*.db
 
-# Temporary files
-*.tmp
-*.temp
-.temp/
+# Docs (optional)
+README.md
+*.md
+docs/
