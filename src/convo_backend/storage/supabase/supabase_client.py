@@ -13,7 +13,6 @@ def fetch_study_and_questions(participant_id):
 
     # Fetch study_id from studies_participant_responses table
     response = supabase_client.table("studies_participant_responses").select("study_id,language").eq("id", participant_id).execute()
-    print(response)
     study_id = response.data[0]['study_id'] if response.data else None
     participant_language = response.data[0]['language'] if response.data else None
     logger.info(f"Fetched participant {participant_id} - language: {participant_language}, study_id: {study_id}")
@@ -42,6 +41,10 @@ def fetch_study_and_questions(participant_id):
     if not questions:
         logger.warning(f"No questions found for study_id {study_id}")
         
-    agent = supabase_client.table('studies_agents').select('*').eq('study_id', study_id).execute().data[0]
+    agents_data = supabase_client.table('studies_agents').select('*').eq('study_id', study_id).execute().data
+    if not agents_data:
+        logger.error(f"No agent configured for study_id {study_id}")
+        return None, None, None, None
+    agent = agents_data[0]
 
     return study, questions, agent, participant_language

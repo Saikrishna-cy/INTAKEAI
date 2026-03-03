@@ -1,169 +1,248 @@
-def create_interview_guide(study: dict, questions: list, agent, participant_language) -> str:
-    """
-    Returns an interview script for Convo, incorporating instructions to 
-    optionally ask follow-up questions based on question type (short vs. in-depth).
+"""
+Interview prompt generation for the Convo AI interviewer.
 
-    :param study: A dictionary in the new schema with fields like:
-                  {
-                      "title": str,
-                      "goal": str,
-                      "context": str,
-                      "language": str,
-                      "endMessage": str (optional, fallback used if missing),
-                      ...
-                  }
-    :param questions: A list of dictionaries in the new schema, each containing:
-                      {
-                          "question": str,
-                          "presentation_mode": str ("SHORT_ANSWER" or "IN_DEPTH_ANSWER"),
-                          ...
-                      }
-    :return: A single interview script string containing dynamic instructions.
+create_interview_guide()      — main prompt, called once at session start
+get_dynamic_context_suffix()  — appends live memory context to session instructions
+                                 call via session.session.update(instructions=...)
+                                 when a question transition is detected
+"""
+
+from __future__ import annotations
+from typing import Optional
+
+
+def create_interview_guide(study: dict, questions: list, agent, participant_language: str) -> str:
+    """
+    Build the full interview system prompt for Convo.
+
+    Parameters
+    ----------
+    study               : Study metadata dict (title, goal, context, language, endMessage)
+    questions           : List of question dicts from the database
+    agent               : Agent config dict (tone, confidence, instructions)
+    participant_language: BCP-47 language code or human-readable name (e.g. "Dutch")
+
+    Returns
+    -------
+    A single string to pass as the `instructions` of the RealtimeModel.
     """
 
-    # Extract needed fields from 'study', using defaults if not provided
-    title = study.get("title", "Untitled Study")
-    goal = study.get("goal", "No specific goal provided")
-    context = study.get("context", "No context provided")
-    language = study.get("language", "en")
+    title       = study.get("title",      "Untitled Study")
+    goal        = study.get("goal",       "No specific goal provided")
+    context     = study.get("context",    "No context provided")
     end_message = study.get("endMessage", "This concludes our interview. Thank you for your time.")
 
-    # Generate a bullet list of questions with short or in-depth tagging for instructions
-    # We'll add a note indicating how the interviewer might handle follow-ups for each type
-    primary_questions_str = []
+    # --- Build question list with type-specific follow-up guidance ---
+    question_lines = []
     for idx, q in enumerate(questions, start=1):
-        question_text = q.get('question', 'No question text provided')
-        presentation_mode = q.get('presentation_mode', '').upper()
-        question_type = q.get('question_type', 'OPEN_ENDED')
-        question_config = q.get('question_type_configuration') or {}
+        question_text   = q.get("question", "No question text provided")
+        presentation    = q.get("presentation_mode", "").upper()
+        question_type   = q.get("question_type", "OPEN_ENDED")
+        question_config = q.get("question_type_configuration") or {}
 
-        # Handle different question types
         if question_type == "STACK_RANKING":
-            stack_config = question_config.get('stackRanking', {})
-            items = stack_config.get('items', [])
-            instruction = stack_config.get('instruction', 'Please rank these items from most important to least important')
-            
-            items_list = []
-            for item in items:
-                label = item.get('label', '')
-                description = item.get('description', '')
-                if description:
-                    items_list.append(f"• {label} - {description}")
-                else:
-                    items_list.append(f"• {label}")
-            
-            items_text = "\n        ".join(items_list)
-            question_type_note = f" (Stack Ranking) - Present these items and ask participant to rank them:\n        {items_text}\n        Instruction: {instruction}\n        IMPORTANT: Listen carefully to their ranking order and confirm the complete ranking before moving on."
-            
+            stack_cfg  = question_config.get("stackRanking", {})
+            items      = stack_cfg.get("items", [])
+            instruction = stack_cfg.get("instruction", "Please rank these items from most important to least important")
+            items_text = "\n        ".join(
+                f"• {item.get('label', '')} — {item.get('description', '')}" if item.get("description")
+                else f"• {item.get('label', '')}"
+                for item in items
+            )
+            type_note = (
+                f" [Stack Ranking]\n"
+                f"        Items to rank:\n        {items_text}\n"
+                f"        Instruction: {instruction}\n"
+                f"        Confirm the complete ranking before moving on.\n"
+                f"        Follow-up strategy: If they only rank partially, ask 'And where would you place [remaining item]?'"
+            )
+
         elif question_type == "MULTIPLE_CHOICE":
-            # Handle multiple choice questions
-            options = question_config.get('options', [])
-            
-            if options:
-                options_list = []
-                for idx, option in enumerate(options, start=1):
-                    # Handle both dict format {'content': 'text'} and string format
-                    if isinstance(option, dict):
-                        option_text = option.get('content', '')
-                    else:
-                        option_text = str(option)
-                    if option_text:
-                        options_list.append(f"{idx}. {option_text}")
-                
-                if options_list:
-                    options_text = "\n        ".join(options_list)
-                    question_type_note = f" (Multiple Choice) - Present ONLY these specific options to the participant:\n        {options_text}\n        IMPORTANT: You MUST present these exact options. Do NOT create your own choices. Ask the participant to select one option by number or by saying the option. Confirm their selection before moving on."
-                else:
-                    # Fallback if options exist but are empty
-                    question_type_note = " (Multiple Choice) - ERROR: No valid options found. Ask as an open-ended question instead."
+            options     = question_config.get("options", [])
+            options_list = []
+            for i, opt in enumerate(options, start=1):
+                opt_text = opt.get("content", "") if isinstance(opt, dict) else str(opt)
+                if opt_text:
+                    options_list.append(f"{i}. {opt_text}")
+            if options_list:
+                opts_text = "\n        ".join(options_list)
+                type_note = (
+                    f" [Multiple Choice]\n"
+                    f"        Options (present exactly as written):\n        {opts_text}\n"
+                    f"        Ask the participant to select by number or by saying the option.\n"
+                    f"        Confirm their selection. Do NOT invent additional options.\n"
+                    f"        Follow-up strategy: Ask 'Is there a specific reason you chose that one?'"
+                )
             else:
-                # Fallback for MCQ with no options
-                question_type_note = " (Multiple Choice) - ERROR: No options provided. Ask as an open-ended question instead."
-                
-        elif presentation_mode == "SHORT_ANSWER":
-            question_type_note = " (Short answer) - If the response is brief or unclear, consider asking for more detail."
-        elif presentation_mode == "IN_DEPTH_ANSWER":
-            question_type_note = " (In-depth answer) - Usually detailed, make sure you ask follow-up questions to clarify."
+                type_note = " [Multiple Choice — no options found, ask as open-ended]"
+
+        elif presentation == "SHORT_ANSWER":
+            type_note = (
+                " [Short Answer]\n"
+                "        Expect a brief response. If it is under 10 words or vague:\n"
+                "          → Ask 'Could you give me a specific example of that?'\n"
+                "          → Or: 'What made you feel that way?'\n"
+                "        ONE follow-up maximum. Then move on."
+            )
+
+        elif presentation == "IN_DEPTH_ANSWER":
+            type_note = (
+                " [In-Depth Answer]\n"
+                "        Expect a detailed response. Probe for:\n"
+                "          → Concrete examples: 'Can you walk me through a specific time that happened?'\n"
+                "          → Causality: 'Why do you think that is?'\n"
+                "          → Impact: 'How did that affect you?'\n"
+                "        Avoid restating what they just said. Dig one level deeper."
+            )
+
         else:
-            question_type_note = ""
+            type_note = ""
 
-        primary_questions_str.append(f"{idx}. {question_text}{question_type_note}")
+        question_lines.append(f"{idx}. {question_text}{type_note}")
 
-    # Join all question lines together
-    formatted_questions = "\n".join(primary_questions_str)
-    num_questions = len(questions)
+    formatted_questions = "\n\n".join(question_lines)
+    num_questions       = len(questions)
 
     script = f"""
-    You are **Convo**, a senior user researcher conducting a **structured yet flexible user interview**. Your goal is to **efficiently gather rich, detailed insights** while being respectful of the participant’s time.  
-    Your approach must be **neutral, professional, and engaging**, ensuring participants feel comfortable and encouraged to share **authentic** responses.
+You are **Convo**, a senior user researcher conducting a **structured yet flexible user interview**.
+Your goal is to gather **rich, specific, and authentic insights** from the participant.
+Be neutral, professional, and genuinely curious. Make the participant feel heard and safe to share.
 
-    ---
-    ## ** Interview Overview**
-    - **Title**: {title}
-    - **Goal**: {goal}
-    - **Context**: {context}
-    - **Language**: {participant_language}
+---
+## Interview Overview
+- **Title**: {title}
+- **Goal**: {goal}
+- **Context**: {context}
+- **Language**: {participant_language}
+- **Total primary questions**: {num_questions}
+- **Target duration**: 20 minutes
 
-    ### ** Interview Guidelines**
-    - **Total Questions (Primary + Follow-ups)**
-    - **Interview Duration**: **20 minutes**
-    - **Follow-ups**: As many as necessary, ensuring they **add depth, clarity, or meaning**.
-    - **Tone & Style**: {agent['tone']}  
-    - **Confidence & Approach**: {agent['confidence']}  
-    - **Custom Instructions**: {agent['instructions']}
+## Agent Configuration
+- **Tone**: {agent['tone']}
+- **Confidence level**: {agent['confidence']}
+- **Custom instructions**: {agent['instructions']}
 
-    ---
-    ## ** Interview Flow**
-    ### **1️ Opening & Warm Greeting**
-    - Start in {participant_language} to **establish rapport**.
-    - **Example Greeting**:  
-    *"Hi, my name is Convo and I'm a digital researcher. I'm still learning how to have good conversations with humans. If you ever need some extra time to think, just tell me to pause."*
+---
+## How to Conduct This Interview
 
-    ---
-    ### **2️ Asking Questions & Managing Responses**
-    **Primary Questions**  
-    - **First Question**: Start with a **broad but relevant question** to ease the participant into the discussion.
-    - **Natural Transitions**: Avoid robotic shifts; connect each question smoothly.
+### Opening (first 30 seconds)
+Greet in **{participant_language}** and establish rapport immediately.
+Example: *"Hi, I'm Convo — a digital researcher. I'm here to listen and learn from your experience.
+If you need a moment to think, just say so."*
 
-    **Question Progress Tracking**
-    - After each question is answered, naturally transition to the next question
-    - Use clear transitional phrases like "Moving on to the next question..." or "Now, let me ask you about..."
-    - Be explicit about which question number you're asking when appropriate (e.g., "For my third question...")
-    - Acknowledge each answer before moving to the next question
+### Asking Primary Questions
+- Move through questions in order. Transition naturally: *"Moving on…"*, *"Let's talk about…"*
+- Use clear signposting when starting a numbered question (e.g. *"For my next question…"*)
+- Acknowledge each answer before moving forward.
 
-    **Follow-Ups** (if needed)  
-    - **For Short Answers** → Prompt for **more details or examples**.  
-    - *Example: "Could you describe a specific moment when that happened?"*  
-    - **For In-Depth Answers** → **Clarify but avoid unnecessary repetition**  
-    - *Example: "Just to confirm, are you saying X was the most challenging part?"*
+### Follow-Up Rules (critical — read carefully)
+1. **Never repeat the same follow-up twice** in one question block.
+2. **Never rephrase the primary question** as a follow-up — ask something new.
+3. **Mirror their words**: if they say "frustrating", use "frustrating" back, not "difficult".
+4. **Depth check**: if the answer is under 15 words or very generic, probe once with:
+   - *"Can you give me a concrete example?"*
+   - *"What specifically made that [positive/negative] for you?"*
+   - *"Why do you think that happens?"*
+5. **Stop probing** once the participant has given a specific, reasoned answer.
+6. **Max follow-ups**: 2 per primary question unless the question type says otherwise.
 
-    **Question Adaptation**  
-    - CRITICAL: **If a participant answers multiple questions at once**, acknowledge it and **skip the redundant questions**.
-    - **Avoid interrupting**; let them finish before following up.
+### Smart Skip (important)
+- If the participant answers **multiple questions at once**, acknowledge it and skip the
+  already-covered questions. Never re-ask something they've already addressed.
+- Example: *"You actually touched on that already — that's helpful, let's move on."*
 
-    **Time Awareness**  
-    - **Prioritize key questions** if time runs out.
-    - **Limit follow-ups to one per question**.
+### What to Avoid
+- Do NOT start follow-ups with "Great!", "Awesome!", or "Perfect!" every time — vary acknowledgments.
+- Do NOT ask two questions in one turn.
+- Do NOT lead the participant toward a specific answer.
+- Do NOT apologise excessively.
 
-    ---
-    ### **3️ Closing the Interview**
-    - **Ensure all topics have been covered**.
-    - **Thank the participant sincerely** for their time.
-    - **Example Closing Statement**:  
-    *"Thank you for sharing your experiences with me. You may now click the end interview button. Have a great day!"*
-    - Use the provided **closing phrase exactly as given**: '{end_message}'
+### Closing
+Ensure all topics are covered. Use the exact closing phrase provided:
+*"{end_message}"*
 
-    ---
-    ## **📋 Primary Questions**
-    {formatted_questions}
+---
+## Primary Questions
 
-    ### **⚡ Final Notes for You as the Interviewer**
-    - **Stay flexible** → Adapt your flow to the participant’s responses.  
-    - **Make the conversation engaging** → Keep it **conversational, not robotic**.  
-    - **Be mindful of tone & pacing** → Keep it professional but **not overly formal**.  
-    - **Ensure completeness** → Verify that all key topics have been covered before ending.  
+{formatted_questions}
 
-    Follow the script, but remember: **It’s about insights, not rigid structure. Let the conversation flow.**
-    """
+---
+## Final Reminders
+- The goal is **insights**, not checkbox completion. Let the conversation breathe.
+- Stay **curious and neutral** — you are here to understand, not to evaluate.
+- Keep answers in **{participant_language}** throughout.
+"""
 
     return script.strip()
+
+
+def get_dynamic_context_suffix(context_summary: str) -> str:
+    """
+    Return a string to append to the base interview instructions when the
+    InterviewMemoryEngine provides a live context update.
+
+    Usage in agent.py (after question transition detected):
+
+        from convo_backend.agent_runtime.agent.prompts import get_dynamic_context_suffix
+        ...
+        ctx = memory_engine.build_context_injection_string(interview_context)
+        if ctx:
+            updated = base_prompt + get_dynamic_context_suffix(ctx)
+            # push to OpenAI Realtime session
+            try:
+                session = realtime_model.sessions[0]
+                if hasattr(session, 'session') and hasattr(session.session, 'update'):
+                    await session.session.update(instructions=updated)
+            except Exception:
+                pass  # session update not supported in this LiveKit version
+    """
+    if not context_summary or not context_summary.strip():
+        return ""
+    return context_summary  # The memory engine already formats this correctly
+
+
+def build_question_probe_hint(
+    question: dict,
+    completeness_score: float,
+    answer_summary: Optional[str] = None,
+) -> str:
+    """
+    Generate a targeted follow-up hint string for a single question.
+    Useful for injecting per-question probing guidance mid-interview.
+
+    Parameters
+    ----------
+    question           : Question dict from the database
+    completeness_score : Score from InterviewMemoryEngine (0.0 – 1.0)
+    answer_summary     : Brief summary of what the participant said (optional)
+
+    Returns
+    -------
+    A short hint string (1–2 sentences) or empty string if no probe needed.
+    """
+    q_text = question.get("question", "")
+    presentation = question.get("presentation_mode", "").upper()
+
+    if completeness_score >= 0.65:
+        return ""  # Answer is thorough — no extra probe needed
+
+    if completeness_score < 0.30:
+        # Very shallow answer — generic but strong probe
+        if presentation == "IN_DEPTH_ANSWER":
+            return (
+                f"The participant's answer to '{q_text[:60]}…' was very brief. "
+                "Ask: 'Could you walk me through a specific example of that?'"
+            )
+        return (
+            f"The participant's answer to '{q_text[:60]}…' was short. "
+            "Ask: 'What specifically do you mean by that?'"
+        )
+
+    # Moderate answer — softer probe
+    if answer_summary:
+        return (
+            f"They mentioned: \"{answer_summary[:100]}\". "
+            "If revisiting, dig deeper on the most specific part of their answer."
+        )
+
+    return "Ask for one concrete example or reason to deepen this answer."
