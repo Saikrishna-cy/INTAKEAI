@@ -3,14 +3,6 @@
 Test for false positives with the lowered French threshold.
 """
 
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-from analyze.semantic_matching.embedding_semantic_matcher_enhanced import preload_model
-print("Preloading model...")
-preload_model()
-
 from analyze.semantic_matching.embedding_semantic_matcher_enhanced import EmbeddingSemanticQuestionMatcher
 
 def test_false_positives():
@@ -70,13 +62,13 @@ def test_false_positives():
         
         if result:
             debug = matcher.get_debug_info(speech)
-            best_score = debug['similarities'][0]['total_score']
+            best_score = debug['similarities'][0]['total']
             false_positives.append((speech, result, best_score))
             print(f"❌ FALSE POSITIVE: \"{speech[:50]}...\"")
             print(f"   Incorrectly matched to Q{result} (score: {best_score:.3f})")
         else:
             debug = matcher.get_debug_info(speech)
-            best_score = debug['similarities'][0]['total_score']
+            best_score = debug['similarities'][0]['total']
             print(f"✅ Correctly rejected: \"{speech[:50]}...\"")
             print(f"   Best score: {best_score:.3f} < {matcher.similarity_threshold}")
     
@@ -110,13 +102,13 @@ def test_false_positives():
         
         if result:
             debug = matcher_cross.get_debug_info(speech)
-            best_score = debug['similarities'][0]['total_score']
+            best_score = debug['similarities'][0]['total']
             false_positives.append((speech, result, best_score))
             print(f"❌ FALSE POSITIVE: \"{speech[:50]}...\"")
             print(f"   Incorrectly matched to Q{result} (score: {best_score:.3f})")
         else:
             debug = matcher_cross.get_debug_info(speech)
-            best_score = debug['similarities'][0]['total_score']
+            best_score = debug['similarities'][0]['total']
             print(f"✅ Correctly rejected: \"{speech[:50]}...\"")
             print(f"   Best score: {best_score:.3f} < {matcher_cross.similarity_threshold}")
     

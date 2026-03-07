@@ -76,7 +76,7 @@ def test_german_study_english_participant():
             # Get debug info for failed matches
             debug_info = matcher.get_debug_info(speech)
             print(f"  DEBUG: Top match was Q{debug_info['similarities'][0]['question_num']} " +
-                  f"with score {debug_info['similarities'][0]['total_score']:.3f}")
+                  f"with score {debug_info['similarities'][0]['total']:.3f}")
             print(f"  Threshold: {debug_info['threshold']:.3f}, Gap delta: {debug_info['gap_delta']:.3f}")
             print(f"  Recommendation: {debug_info['recommendation']}")
     
@@ -108,8 +108,8 @@ def test_german_study_english_participant():
     
     print(f"\nTop 3 matches:")
     for i, sim in enumerate(debug['similarities'][:3], 1):
-        print(f"  {i}. Q{sim['question_num']}: {sim['total_score']:.4f} " +
-              f"({'MATCH' if sim['matches_threshold'] else 'no match'})")
+        print(f"  {i}. Q{sim['question_num']}: {sim['total']:.4f} " +
+              f"({'MATCH' if sim['above_threshold'] else 'no match'})")
         print(f"     Question: {sim['question_text']}")
     
     print(f"\nRecommendation: {debug['recommendation']}")

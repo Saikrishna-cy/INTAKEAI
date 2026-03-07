@@ -3,15 +3,6 @@
 Test that French same-language matching now works with lowered threshold.
 """
 
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
-# Preload model to avoid timeout
-from analyze.semantic_matching.embedding_semantic_matcher_enhanced import preload_model
-print("Preloading model...")
-preload_model()
-
 from analyze.semantic_matching.embedding_semantic_matcher_enhanced import EmbeddingSemanticQuestionMatcher
 
 def test_french_fix():
@@ -56,7 +47,7 @@ def test_french_fix():
         status = "✅" if result == expected else "❌"
         
         debug = matcher.get_debug_info(speech)
-        best_score = debug['similarities'][0]['total_score']
+        best_score = debug['similarities'][0]['total']
         
         print(f"\n{status} Speech: \"{speech[:60]}...\"")
         print(f"   Expected: Q{expected}, Got: Q{result if result else 'None'}")

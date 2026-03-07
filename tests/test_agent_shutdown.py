@@ -225,7 +225,6 @@ def mock_tracker(mock_ctx):
 class TestNormalCompletion:
     """Tests for normal interview completion scenarios"""
     
-    @pytest.mark.asyncio
     async def test_all_questions_answered_cleanup_once(self, mock_ctx, mock_participant, mock_multimodal_agent, mock_tracker):
         """
         Test that cleanup is called exactly once when all questions are answered normally.
@@ -257,7 +256,6 @@ class TestNormalCompletion:
             
         assert len(cleanup_calls) == 3  # Called 3 times in this test scenario
         
-    @pytest.mark.asyncio
     async def test_cleanup_sequence_order(self, mock_ctx, mock_multimodal_agent, mock_realtime_model):
         """
         Test that cleanup steps occur in the correct order.
@@ -313,7 +311,6 @@ class TestNormalCompletion:
         ]
         assert cleanup_order == expected_order
         
-    @pytest.mark.asyncio
     async def test_no_errors_in_logs_on_normal_completion(self, caplog):
         """
         Test that no errors are logged during normal cleanup.
@@ -338,7 +335,6 @@ class TestNormalCompletion:
 class TestEarlyTermination:
     """Tests for early termination scenarios"""
     
-    @pytest.mark.asyncio
     async def test_participant_disconnect_triggers_cleanup(self, mock_room, mock_ctx, mock_participant):
         """
         Test cleanup when participant disconnects mid-interview.
@@ -366,7 +362,6 @@ class TestEarlyTermination:
         
         assert cleanup_triggered, "Cleanup was not triggered on participant disconnect"
         
-    @pytest.mark.asyncio  
     async def test_browser_close_cleanup(self, mock_room):
         """
         Test cleanup when browser is closed/refreshed.
@@ -392,7 +387,6 @@ class TestEarlyTermination:
         assert cleanup_triggered, "Cleanup was not triggered on room disconnect"
         assert mock_room._disconnected, "Room should be marked as disconnected"
         
-    @pytest.mark.asyncio
     async def test_network_interruption_cleanup(self, mock_ctx):
         """
         Test cleanup during network interruption.
@@ -421,7 +415,6 @@ class TestEarlyTermination:
 class TestTimeoutHandling:
     """Tests for timeout scenarios"""
     
-    @pytest.mark.asyncio
     async def test_30_minute_timeout_triggers_cleanup(self):
         """
         Test that 30-minute timeout triggers cleanup.
@@ -455,7 +448,6 @@ class TestTimeoutHandling:
         result = await mock_monitor_completion(timeout_override=0.1)
         assert result == "timeout", "Should have timed out"
         
-    @pytest.mark.asyncio
     async def test_questions_pending_at_timeout(self, mock_tracker):
         """
         Test handling of pending questions when timeout occurs.
@@ -480,7 +472,6 @@ class TestTimeoutHandling:
 class TestSignalHandling:
     """Tests for signal handling"""
     
-    @pytest.mark.asyncio
     async def test_sigterm_triggers_graceful_shutdown(self):
         """
         Test SIGTERM signal triggers graceful shutdown.
@@ -513,7 +504,6 @@ class TestSignalHandling:
             # Restore original handler
             signal.signal(signal.SIGTERM, old_handler)
             
-    @pytest.mark.asyncio
     async def test_sigint_triggers_graceful_shutdown(self):
         """
         Test SIGINT (Ctrl+C) triggers graceful shutdown.
@@ -549,7 +539,6 @@ class TestSignalHandling:
 class TestErrorResilience:
     """Tests for error handling during cleanup"""
     
-    @pytest.mark.asyncio
     async def test_exception_during_agent_stop(self, mock_multimodal_agent):
         """
         Test cleanup continues when agent.stop() throws exception.
@@ -570,7 +559,6 @@ class TestErrorResilience:
             
         assert cleanup_completed, "Cleanup should continue despite stop error"
         
-    @pytest.mark.asyncio
     async def test_exception_during_session_close(self, mock_realtime_model):
         """
         Test cleanup continues when session.close() throws exception.
@@ -590,7 +578,6 @@ class TestErrorResilience:
             
         assert cleanup_completed, "Cleanup should continue despite session close error"
         
-    @pytest.mark.asyncio
     async def test_network_error_during_cleanup(self, mock_tracker):
         """
         Test cleanup handles network errors gracefully.
@@ -615,7 +602,6 @@ class TestErrorResilience:
         # Cleanup should handle this gracefully
         assert True, "Cleanup handled network error"
         
-    @pytest.mark.asyncio
     async def test_all_cleanup_steps_attempted_despite_errors(self):
         """
         Test that all cleanup steps are attempted even if some fail.
@@ -678,7 +664,6 @@ class TestErrorResilience:
 class TestRaceConditions:
     """Tests for race condition prevention"""
     
-    @pytest.mark.asyncio
     async def test_multiple_cleanup_triggers_simultaneously(self):
         """
         Test that multiple simultaneous cleanup triggers only run cleanup once.
@@ -713,7 +698,6 @@ class TestRaceConditions:
         
         assert cleanup_count == 1, f"Cleanup should run only once, but ran {cleanup_count} times"
         
-    @pytest.mark.asyncio
     async def test_participant_reconnect_during_cleanup(self):
         """
         Test handling of participant reconnection during cleanup.
@@ -747,7 +731,6 @@ class TestRaceConditions:
         assert cleanup_completed
         assert reconnect_attempted
         
-    @pytest.mark.asyncio
     async def test_cleanup_while_agent_speaking(self, mock_multimodal_agent):
         """
         Test cleanup triggered while agent is speaking.
@@ -782,7 +765,6 @@ class TestRaceConditions:
         assert cleanup_completed
         assert not agent_speaking
         
-    @pytest.mark.asyncio
     async def test_no_deadlocks_with_multiple_locks(self):
         """
         Test that multiple locks don't cause deadlocks.
@@ -821,7 +803,6 @@ class TestRaceConditions:
 class TestResourceLeaks:
     """Tests for resource leak prevention"""
     
-    @pytest.mark.asyncio
     async def test_no_dangling_connections(self, mock_realtime_model):
         """
         Test that all connections are closed after cleanup.
@@ -843,7 +824,6 @@ class TestResourceLeaks:
         for session in mock_realtime_model.sessions:
             session.close.assert_called_once()
             
-    @pytest.mark.asyncio
     async def test_event_handlers_removed(self, mock_multimodal_agent):
         """
         Test that all event handlers are removed during cleanup.
@@ -867,7 +847,6 @@ class TestResourceLeaks:
         assert handler1 not in mock_multimodal_agent._event_handlers.get("agent_speech_committed", [])
         assert handler2 not in mock_multimodal_agent._event_handlers.get("agent_speech_interrupted", [])
         
-    @pytest.mark.asyncio
     async def test_background_tasks_cancelled(self):
         """
         Test that all background tasks are cancelled during cleanup.
@@ -901,7 +880,6 @@ class TestResourceLeaks:
         for result in results:
             assert isinstance(result, asyncio.CancelledError) or result == "cancelled"
             
-    @pytest.mark.asyncio
     async def test_memory_usage_after_cleanup(self):
         """
         Test memory is properly freed after cleanup.
@@ -928,7 +906,6 @@ class TestResourceLeaks:
 class TestIntegration:
     """Integration tests for complete flows"""
     
-    @pytest.mark.asyncio
     async def test_full_interview_normal_completion(self, mock_ctx, mock_participant, mock_tracker):
         """
         Test complete interview flow with normal ending.
@@ -956,7 +933,6 @@ class TestIntegration:
         # Verify final state sync
         assert any(event["type"] == "state_sync" for event in mock_tracker.events_sent)
         
-    @pytest.mark.asyncio
     async def test_full_interview_early_exit(self, mock_ctx, mock_room, mock_tracker):
         """
         Test interview with early participant exit.
@@ -983,7 +959,6 @@ class TestIntegration:
         assert 2 in mock_tracker.questions_started
         assert 2 not in mock_tracker.questions_completed  # Interrupted
         
-    @pytest.mark.asyncio
     async def test_multiple_interviews_sequence(self):
         """
         Test multiple interviews in sequence without interference.
@@ -1021,7 +996,6 @@ class TestIntegration:
             assert tracker.participant_id == f"participant_session_{i}"
             assert len(tracker.questions_completed) == 3
             
-    @pytest.mark.asyncio
     async def test_cleanup_idempotency(self):
         """
         Test that cleanup is idempotent (safe to call multiple times).
@@ -1052,7 +1026,6 @@ class TestIntegration:
 class TestPerformance:
     """Performance and timing tests"""
     
-    @pytest.mark.asyncio
     async def test_cleanup_completes_within_timeout(self):
         """
         Test that cleanup completes within reasonable time.
@@ -1080,7 +1053,6 @@ class TestPerformance:
         except asyncio.TimeoutError:
             pytest.fail("Cleanup timed out after 5 seconds")
             
-    @pytest.mark.asyncio
     async def test_cleanup_handles_slow_operations(self):
         """
         Test cleanup handles slow/hanging operations gracefully.

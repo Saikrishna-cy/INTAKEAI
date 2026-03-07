@@ -57,6 +57,18 @@ load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 
+# --- Module-level cleanup delegate ---
+# cleanup_agent_and_connections is defined as a nested closure inside run_multimodal_agent
+# (because it captures nonlocal session state). This module-level delegate makes it
+# importable and patchable by tests, while delegating to the active session's closure.
+from typing import Optional, Callable
+_active_cleanup_fn: Optional[Callable] = None
+
+async def cleanup_agent_and_connections() -> None:
+    """Module-level entrypoint — delegates to the active session's cleanup closure."""
+    if _active_cleanup_fn is not None:
+        await _active_cleanup_fn()
+
 # --- Lightweight model warmup (non-blocking for event loop) ---
 _warmup_done = False
 _warmup_lock = asyncio.Lock()
@@ -1179,7 +1191,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             loop.call_soon_threadsafe(lambda: asyncio.create_task(cleanup_agent_and_connections()))
     
     # Comprehensive cleanup function
-    async def cleanup_agent_and_connections():
+    async def _cleanup_agent_and_connections_impl():
         """Centralized cleanup function for all resources"""
         nonlocal cleanup_done, cleanup_started, multimodal_agent, realtime_model, retry_handler, background_tasks
         
@@ -1372,7 +1384,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 
             except Exception as e:
                 logger.error(f"[Cleanup] Unexpected error during cleanup: {e}")
-    
+
+    # Wire the session's cleanup closure into the module-level delegate so that
+    # tests can import and patch `agent.cleanup_agent_and_connections`.
+    global _active_cleanup_fn
+    _active_cleanup_fn = _cleanup_agent_and_connections_impl
+
     # Register shutdown callback with context
     ctx.add_shutdown_callback(cleanup_agent_and_connections)
     

@@ -14,6 +14,9 @@ load_dotenv('.env.local')
 
 from collect.translation.background_translator import BackgroundTranslationService
 
+import pytest
+
+@pytest.mark.skip(reason="Requires real Supabase credentials (.env.local)")
 async def test_translation_locally():
     """Test the translation service locally without database trigger."""
     
@@ -53,6 +56,7 @@ async def test_translation_locally():
     except Exception as e:
         print(f"❌ Error: {e}")
 
+@pytest.mark.skip(reason="Requires real Supabase credentials (.env.local)")
 async def test_api_endpoint_locally():
     """Test the API endpoint locally."""
     from api_translation import app

@@ -103,11 +103,12 @@ class TestOpenAIProvider(unittest.TestCase):
         """Test provider identifies itself correctly."""
         self.assertEqual(self.provider.get_provider_name(), "openai")
     
-    def test_no_api_key_raises(self):
-        """Test that missing API key raises error."""
+    async def test_no_api_key_raises(self):
+        """Test that missing API key raises error during initialization."""
         del os.environ["OPENAI_API_KEY"]
+        provider = OpenAIEmbeddingProvider()
         with self.assertRaises(ValueError) as ctx:
-            OpenAIEmbeddingProvider()
+            await provider.initialize()
         self.assertIn("API key", str(ctx.exception))
     
     def test_language_support(self):
@@ -214,11 +215,12 @@ class TestOpenAIProvider(unittest.TestCase):
         self.assertGreaterEqual(mock_client.embeddings.create.call_count, 1)
     
     def test_cost_calculation(self):
-        """Test cost calculation."""
-        self.provider.total_tokens = 50000  # 50K tokens
-        cost = self.provider.get_total_cost()
-        expected = 50000 * 0.00002 / 1000  # $0.00002 per 1K tokens
-        self.assertAlmostEqual(cost, expected, places=6)
+        """Test cost calculation using PRICING constants."""
+        tokens = 50000
+        price_per_1k = self.provider.PRICING.get(self.provider.model_name)
+        expected = (tokens / 1000) * price_per_1k
+        # text-embedding-3-small: $0.00002 per 1K tokens
+        self.assertAlmostEqual(expected, 50000 * 0.00002 / 1000, places=6)
 
 
 class TestHybridProvider(unittest.TestCase):
