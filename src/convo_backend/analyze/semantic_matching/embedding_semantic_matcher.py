@@ -226,21 +226,32 @@ class EmbeddingSemanticQuestionMatcher:
         Detect which (not-yet-asked) questions the participant may have
         already answered in their response (Smart Skip).
 
+        Splits the utterance into clause-level chunks and scores each chunk
+        independently, then takes the max score per question.  This prevents
+        multi-topic utterances from diluting the embedding of a specific topic
+        that directly answers a future question.
+
         Returns a set of 1-indexed question numbers.
         """
         if not user_speech or not user_speech.strip():
             return set()
 
-        hybrid_scores = self._compute_hybrid_scores(user_speech, "unknown")
-        matched = set()
-        for q_num, score in hybrid_scores:
-            if q_num in exclude_indices:
-                continue
-            if score >= threshold:
-                matched.add(q_num)
+        # Split on sentence boundaries and common clause connectors.
+        # Keep chunks >= 4 words so one-word fillers are ignored.
+        raw_chunks = re.split(r'[.!?;]|\s+(?:and|but|because|so|since|although|though|while|when)\s+', user_speech)
+        chunks = [c.strip() for c in raw_chunks if len(c.strip().split()) >= 4]
+        if not chunks:
+            chunks = [user_speech]
 
+        best_scores: dict = {}
+        for chunk in chunks:
+            for q_num, score in self._compute_hybrid_scores(chunk, "unknown"):
+                if score > best_scores.get(q_num, 0.0):
+                    best_scores[q_num] = score
+
+        matched = {q for q, score in best_scores.items() if q not in exclude_indices and score >= threshold}
         if matched:
-            logger.info(f"[SmartSkip] Participant implicitly answered: {matched}")
+            logger.info(f"[SmartSkip] Participant implicitly answered: {matched} (chunk-level scoring, {len(chunks)} chunks)")
         return matched
 
     def is_follow_up_question(self, agent_speech: str) -> bool:

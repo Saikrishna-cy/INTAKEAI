@@ -480,12 +480,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         try:
             if realtime_model and realtime_model.sessions:
                 session = realtime_model.sessions[0]
-                if hasattr(session, 'session') and hasattr(session.session, 'update'):
+                if hasattr(session, 'session_update'):
+                    await session.session_update(instructions=combined)
+                elif hasattr(session, 'session') and hasattr(session.session, 'update'):
                     await session.session.update(instructions=combined)
                 elif hasattr(session, '_session') and hasattr(session._session, 'update'):
                     await session._session.update(instructions=combined)
                 else:
-                    # Neither API variant found — instructions will not be updated this turn
+                    # No known API variant found — instructions will not be updated this turn
                     logger.warning(
                         "[Instructions] No session.update method found on current session "
                         "— mid-interview instruction updates are unavailable for this SDK version"
