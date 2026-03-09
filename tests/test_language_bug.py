@@ -8,10 +8,21 @@ import sys
 import os
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
+import pytest
 from analyze.semantic_matching.embedding_semantic_matcher import EmbeddingSemanticQuestionMatcher
 from sentence_transformers import SentenceTransformer
 import numpy as np
 
+_SKIP_REASON = (
+    "Diagnostic-only tests that load a real ~400 MB SentenceTransformer model. "
+    "They use print() not assert and were written to investigate the DE/EN "
+    "cross-language matching bug — not for automated CI. "
+    "Running them under pytest --timeout crashes Python 3.14 because "
+    "transformers' threaded tensor materialisation accesses freed memory when "
+    "the timeout kills the main thread mid-load (Windows access violation)."
+)
+
+@pytest.mark.skip(reason=_SKIP_REASON)
 def test_production_scenario():
     """Test the exact scenario: German study questions, English participant."""
     
@@ -73,6 +84,7 @@ def test_production_scenario():
     print("Even though the model is multilingual, the embeddings are")
     print("created separately for each language and don't match across languages.")
     
+@pytest.mark.skip(reason=_SKIP_REASON)
 def test_direct_model_comparison():
     """Test the model directly to understand the embedding behavior."""
     
@@ -104,6 +116,7 @@ def test_direct_model_comparison():
     else:
         print("✗ Model cannot match across languages effectively")
 
+@pytest.mark.skip(reason=_SKIP_REASON)
 def test_with_lower_threshold():
     """Test if lowering the threshold would help."""
     

@@ -150,14 +150,25 @@ class InterviewContext:
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     def get_all_skipped(self) -> Set[int]:
-        """Return union of all skipped questions."""
-        return self.questions_skipped_by_user | self.questions_skipped_by_branch
+        """Return a snapshot union of all skipped questions.
+
+        Copies both source sets before forming the union so callers receive a
+        stable set even if BranchingEngine modifies questions_skipped_by_branch
+        concurrently (e.g. while iterating the result).
+        """
+        return self.questions_skipped_by_user.copy() | self.questions_skipped_by_branch.copy()
 
     def get_next_question_index(self) -> Optional[int]:
-        """Determine the next question to ask based on current state."""
-        asked = self.questions_asked
-        skipped = self.get_all_skipped()
-        for idx in self.question_order:
+        """Determine the next question to ask based on current state.
+
+        Takes consistent snapshots of all three mutable collections before
+        evaluating so that a concurrent engine update cannot make different
+        questions appear or disappear mid-iteration.
+        """
+        asked = self.questions_asked.copy()
+        skipped = self.get_all_skipped()          # already returns a copy
+        order = list(self.question_order)         # snapshot iteration order
+        for idx in order:
             if idx not in asked and idx not in skipped:
                 return idx
         return None

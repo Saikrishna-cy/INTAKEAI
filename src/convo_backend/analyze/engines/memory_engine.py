@@ -379,7 +379,10 @@ class InterviewMemoryEngine(BaseEngine):
                 temperature=0.1,
                 max_tokens=90,
             )
-            return response.choices[0].message.content.strip()
+            content = response.choices[0].message.content
+            if content is None:
+                return _summarize_extractive(utterances)
+            return content.strip()
         except Exception as exc:
             self.logger.warning(f"[Memory] LLM summarization failed ({exc}), using extractive fallback")
             return _summarize_extractive(utterances)
