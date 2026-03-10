@@ -413,9 +413,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     _skip_ctx_string = ""   # Accumulated "do not re-ask" notices from Smart Skip
     _MAX_BRANCH_CTX_CHARS = 2000  # Cap to avoid token-limit overflow
     _MAX_SKIP_CTX_CHARS = 1500   # Cap for smart-skip instruction block
-    # Locks for shared mutable state
-    _skip_ctx_lock = asyncio.Lock()       # guards _skip_ctx_string reads/writes
-    _transition_lock = asyncio.Lock()     # prevents double-completion in _handle_question_transition
 
     realtime_model = openai.realtime.RealtimeModel(
         turn_detection=openai.realtime.ServerVadOptions(
@@ -475,8 +472,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
     async def _push_llm_instructions() -> None:
         """Rebuild and push LLM session instructions: base + memory context + branch rules."""
-        async with _skip_ctx_lock:
-            combined = base_prompt + _memory_ctx_string + _branch_ctx_string + _skip_ctx_string
+        combined = base_prompt + _memory_ctx_string + _branch_ctx_string + _skip_ctx_string
         try:
             if realtime_model and realtime_model.sessions:
                 session = realtime_model.sessions[0]
@@ -526,28 +522,22 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         async def _on_branch_update(instruction_update: str) -> None:
             """Append branch rule instructions into the LLM's live session instructions."""
             nonlocal _branch_ctx_string
-            # Guard under _skip_ctx_lock: _push_llm_instructions reads
-            # _branch_ctx_string under the same lock, so writes must be
-            # protected too to prevent a data race on the string value.
-            async with _skip_ctx_lock:
-                _branch_ctx_string += instruction_update  # Rules accumulate; they don't cancel each other
+            _branch_ctx_string += instruction_update  # Rules accumulate; they don't cancel each other
 
-                # Fix #7: Block-aware truncation — drop oldest complete blocks.
-                # Previous code had `while len(blocks) > 1 ...` which exited early when only
-                # one oversized block remained, leaving the full string untouched.
-                if len(_branch_ctx_string) > _MAX_BRANCH_CTX_CHARS:
-                    blocks = _branch_ctx_string.split("\n\n---")
-                    while len("\n\n---".join(blocks)) > _MAX_BRANCH_CTX_CHARS:
-                        if len(blocks) <= 1:
-                            # Single block is itself oversized — hard-truncate at char boundary
-                            _branch_ctx_string = blocks[0][:_MAX_BRANCH_CTX_CHARS]
-                            break
-                        blocks.pop(0)
-                    else:
-                        _branch_ctx_string = "\n\n---".join(blocks)
+            # Fix #7: Block-aware truncation — drop oldest complete blocks.
+            # Previous code had `while len(blocks) > 1 ...` which exited early when only
+            # one oversized block remained, leaving the full string untouched.
+            if len(_branch_ctx_string) > _MAX_BRANCH_CTX_CHARS:
+                blocks = _branch_ctx_string.split("\n\n---")
+                while len("\n\n---".join(blocks)) > _MAX_BRANCH_CTX_CHARS:
+                    if len(blocks) <= 1:
+                        # Single block is itself oversized — hard-truncate at char boundary
+                        _branch_ctx_string = blocks[0][:_MAX_BRANCH_CTX_CHARS]
+                        break
+                    blocks.pop(0)
+                else:
+                    _branch_ctx_string = "\n\n---".join(blocks)
 
-            # Call outside the lock — _push_llm_instructions acquires _skip_ctx_lock
-            # itself to read the combined string; holding it here would deadlock.
             await _push_llm_instructions()
             # Bug C fix: register any new dynamic questions with the matcher so
             # the tracker can detect when the LLM asks them.
@@ -768,21 +758,18 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         """
         Called when the agent transitions from prev_q to new_q.
         Marks prev_q completed, finalizes its memory summary, and syncs context.
-        Guards against double-completion when rapid transitions fire concurrently.
         """
-        async with _transition_lock:
-            if not prev_q or prev_q == new_q or prev_q in questions_completed:
-                return
-            if prev_q not in questions_asked:
-                logger.warning(f"[QuestionTracker] Skipping completion for Q{prev_q} - was never started")
-                return
+        if not prev_q or prev_q == new_q or prev_q in questions_completed:
+            return
+        if prev_q not in questions_asked:
+            logger.warning(f"[QuestionTracker] Skipping completion for Q{prev_q} - was never started")
+            return
 
-            logger.info(f"[QuestionTracker] Question {prev_q} completed (transition to Q{new_q})")
-            asyncio.create_task(tracker.mark_question_completed(prev_q))
-            questions_completed.add(prev_q)
-            if interview_context:
-                async with interview_context._lock:
-                    interview_context.questions_completed.add(prev_q)
+        logger.info(f"[QuestionTracker] Question {prev_q} completed (transition to Q{new_q})")
+        asyncio.create_task(tracker.mark_question_completed(prev_q))
+        questions_completed.add(prev_q)
+        if interview_context:
+            interview_context.questions_completed.add(prev_q)
 
         _mem = orchestrator.get_engine("memory")
         if _mem is not None and interview_context:
@@ -893,8 +880,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             asyncio.create_task(tracker.mark_question_started(detected_question))
                             questions_asked.add(detected_question)
                             if interview_context:
-                                async with interview_context._lock:
-                                    interview_context.questions_asked.add(detected_question)
+                                interview_context.questions_asked.add(detected_question)
                             await _handle_question_transition(current_question, detected_question)
                             current_question = detected_question
                     return  # Exit early for fallback
@@ -981,8 +967,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         asyncio.create_task(tracker.mark_question_started(detected_question))
                         questions_asked.add(detected_question)
                         if interview_context:
-                            async with interview_context._lock:
-                                interview_context.questions_asked.add(detected_question)
+                            interview_context.questions_asked.add(detected_question)
                         await _handle_question_transition(current_question, detected_question)
                         current_question = detected_question
 
@@ -1033,18 +1018,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             return
         last_user_speech = user_text
 
-        # Snapshot shared state NOW (synchronously, before any async awaits).
-        # The agent may advance to the next question while the skip-detection
-        # task waits for matcher initialisation (up to 3 s).  If we read
-        # `current_question` or `questions_asked` inside the task after those
-        # awaits, Q2 may already be in `questions_asked` and in `current_question`,
-        # which causes: (a) Q2 being excluded from detection, and (b) Q2 being
-        # silently discarded by `newly_answered.discard(current_question)`.
-        _current_q_snapshot: int | None = current_question
-        _exclude_snapshot: set = (
-            questions_asked | questions_answered_by_user | orchestrator.get_questions_to_skip()
-        )
-
         logger.info(f"[UserSpeech] Processing participant response ({len(user_text)} chars)")
 
         # ── Task 1: Sentiment + Branching engines ──────────────────────────────
@@ -1063,10 +1036,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             except Exception as e:
                 logger.warning(f"[Engines] Error processing user speech: {e}")
 
-        # engine_task is captured by the _detect_answered_questions closure below.
-        # Initialise to None so the closure sees a defined variable even if task
-        # creation fails in the except branch.
-        engine_task = None
         try:
             background_tasks[:] = [t for t in background_tasks if not t.done()]
             engine_task = asyncio.create_task(_run_engines_on_user_speech())
@@ -1095,20 +1064,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 if matcher is None:
                     return
 
-                # Wait for the engine task (sentiment + branching) to complete so
-                # that any branch-skip decisions made on THIS utterance are visible
-                # before we compute the exclusion set. Without this, a branch rule
-                # that skips Q5 on this turn would not be in the exclusion set and
-                # Smart Skip could incorrectly mark Q5 as "answered by user".
-                if engine_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
-                    except (asyncio.TimeoutError, Exception):
-                        logger.debug("[SmartSkip] Engine task wait timed out — proceeding with snapshot")
-
-                # Start from the snapshot (captured before any async gap) then add
-                # any branch-skips that the engine task may have just written.
-                exclude_from_detection = _exclude_snapshot | orchestrator.get_questions_to_skip()
+                exclude_from_detection = (
+                    questions_asked | questions_answered_by_user | orchestrator.get_questions_to_skip()
+                )
 
                 if hasattr(matcher, 'detect_answered_questions'):
                     from os import getenv
@@ -1127,9 +1085,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         # Fix #17: use discard on a guaranteed mutable set — .remove()
                         # could fail if detect_answered_questions returns a frozenset.
                         newly_answered = set(newly_answered)
-                        # Discard the question that was active when the user spoke
-                        # (snapshot), NOT current_question which may have advanced.
-                        newly_answered.discard(_current_q_snapshot)
+                        newly_answered.discard(current_question)
 
                         if newly_answered:
                             questions_answered_by_user.update(newly_answered)
@@ -1190,21 +1146,19 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                                 skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
                             skip_lines.append("---")
                             new_skip_block = "\n".join(skip_lines)
-                            # Guard against concurrent _push_llm_instructions reads
-                            async with _skip_ctx_lock:
-                                _skip_ctx_string += new_skip_block
+                            _skip_ctx_string += new_skip_block
 
-                                # Fix #8: cap _skip_ctx_string to prevent unbounded growth
-                                if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
-                                    # Trim oldest complete "---" blocks, mirroring branch ctx logic
-                                    skip_blocks = _skip_ctx_string.split("\n\n---")
-                                    while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
-                                        if len(skip_blocks) <= 1:
-                                            _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
-                                            break
-                                        skip_blocks.pop(0)
-                                    else:
-                                        _skip_ctx_string = "\n\n---".join(skip_blocks)
+                            # Fix #8: cap _skip_ctx_string to prevent unbounded growth
+                            if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
+                                # Trim oldest complete "---" blocks, mirroring branch ctx logic
+                                skip_blocks = _skip_ctx_string.split("\n\n---")
+                                while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
+                                    if len(skip_blocks) <= 1:
+                                        _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
+                                        break
+                                    skip_blocks.pop(0)
+                                else:
+                                    _skip_ctx_string = "\n\n---".join(skip_blocks)
 
                             await _push_llm_instructions()
 
@@ -1459,21 +1413,19 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         logger.info("[Cleanup] Room disconnected, triggering cleanup")
         asyncio.create_task(cleanup_agent_and_connections())
     
-    # Start matcher initialization BEFORE registering event handlers.
-    # If handlers are registered first, an early agent/user speech event that
-    # arrives before matcher_future is assigned would see matcher_future=None
-    # and silently skip Smart Skip for that utterance.
-    logger.info("[QuestionTracker] Starting background matcher initialization")
-    matcher_future = asyncio.create_task(initialize_matcher_async())
-    background_tasks.append(matcher_future)
-
-    # Register event handlers AFTER matcher_future is assigned so every
-    # speech event that fires sees a valid (possibly pending) future.
+    # Register event handlers
     logger.info("[QuestionTracker] Registering speech event handlers")
     multimodal_agent.on("agent_speech_committed", on_agent_speech_committed)
     multimodal_agent.on("agent_speech_interrupted", on_agent_speech_interrupted)
     multimodal_agent.on("user_speech_committed", on_user_speech_committed)  # NEW: engines + smart skip
     logger.info(f"[QuestionTracker] Handlers registered for multimodal_agent: {type(multimodal_agent).__name__}")
+    
+    # Start matcher initialization BEFORE agent.start() to close the timing gap where
+    # early user speech events would see matcher_future=None and silently skip Smart Skip.
+    # The task is queued on the event loop and runs concurrently with agent startup.
+    logger.info("[QuestionTracker] Starting background matcher initialization")
+    matcher_future = asyncio.create_task(initialize_matcher_async())
+    background_tasks.append(matcher_future)
 
     # Start the agent IMMEDIATELY to avoid timeout
     logger.info("[QuestionTracker] Starting multimodal agent")
@@ -1588,18 +1540,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 """Fix #5: include dynamically-added questions in the completion ceiling."""
                 return len(questions) + len(orchestrator.get_dynamic_questions())
 
-            # Snapshot branch-skipped set once per loop iteration so both
-            # the while-condition and the inner early-exit check use the same
-            # consistent value.  Multiple calls to get_questions_to_skip() in
-            # the same iteration could return different values if a branching
-            # rule fires between them, which would make the two conditions
-            # disagree and could cause a premature or missed exit.
-            _branch_skip_snapshot: set = orchestrator.get_questions_to_skip()
-
-            while len(questions_completed | questions_answered_by_user | _branch_skip_snapshot) < _total_q():
-                # Refresh snapshot at the top of each new iteration
-                _branch_skip_snapshot = orchestrator.get_questions_to_skip()
-
+            while len(questions_completed | questions_answered_by_user | orchestrator.get_questions_to_skip()) < _total_q():
                 # Check if cleanup has started
                 if cleanup_started:
                     logger.info("[QuestionTracker] Cleanup started, exiting monitor")
@@ -1624,8 +1565,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     break
 
                 # Fix #5: check against dynamic total, not static len(questions)
-                # Reuse the snapshot refreshed at the top of this iteration.
-                if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
+                if len(questions_asked | questions_answered_by_user | orchestrator.get_questions_to_skip()) >= _total_q():
                     # Give time for final answer
                     await asyncio.sleep(10)
                     
