@@ -107,13 +107,13 @@ async def monitor_agent_speech_semantic(tracker, model, questions, ctx):
         
         # Monitor until all questions are completed or timeout
         timeout = 60 * 30  # 30 minutes max
-        start_time = asyncio.get_running_loop().time()
-
+        start_time = asyncio.get_event_loop().time()
+        
         while len(questions_completed) < len(questions):
             await asyncio.sleep(1)
-
+            
             # Check for timeout
-            if asyncio.get_running_loop().time() - start_time > timeout:
+            if asyncio.get_event_loop().time() - start_time > timeout:
                 logger.warning("[QuestionTracker] Monitoring timeout reached")
                 break
             

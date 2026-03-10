@@ -1,14 +1,6 @@
 """
-Advanced semantic matching using sentence embeddings + BM25 hybrid retrieval.
-
-Combines dense vector similarity (sentence-transformers) with sparse BM25
-keyword matching for higher accuracy and fewer false positives/negatives.
-The hybrid approach catches cases where:
-  - Pure vector misses exact keyword matches (BM25 fills the gap)
-  - Pure BM25 misses paraphrased questions (vector fills the gap)
-
-Hybrid scoring: final_score = alpha * vector_score + (1 - alpha) * bm25_score
-Default alpha = 0.75 (env: QUESTION_MATCHER_HYBRID_ALPHA)
+Advanced semantic matching using sentence embeddings for high accuracy question detection.
+Uses Sentence-BERT for semantic similarity matching.
 """
 
 import re
@@ -22,15 +14,16 @@ import torch
 
 logger = logging.getLogger("embedding-semantic-matcher")
 
-# ---------------------------------------------------------------------------
-# Model cache — loaded once per process
-# ---------------------------------------------------------------------------
-
+# Lightweight in-process cache so the sentence-transformer model is loaded once
 _MODEL_CACHE: Dict[str, SentenceTransformer] = {}
 _MODEL_LOCK = threading.Lock()
 
-
 def _get_or_load_model(model_name: str) -> SentenceTransformer:
+    """Get a shared SentenceTransformer instance for a model name.
+
+    Ensures heavy weights are loaded only once per process to reduce
+    memory and startup time. Thread-safe.
+    """
     with _MODEL_LOCK:
         if model_name in _MODEL_CACHE:
             return _MODEL_CACHE[model_name]
@@ -38,431 +31,355 @@ def _get_or_load_model(model_name: str) -> SentenceTransformer:
         _MODEL_CACHE[model_name] = model
         return model
 
-
 def preload_model(model_name: Optional[str] = None) -> SentenceTransformer:
     """Preload the model into process cache (sync). Safe to call multiple times."""
-    name = model_name or os.getenv("QUESTION_MATCHER_MODEL", "paraphrase-multilingual-MiniLM-L12-v2")
+    name = model_name or os.getenv('QUESTION_MATCHER_MODEL', 'paraphrase-multilingual-MiniLM-L12-v2')
     return _get_or_load_model(name)
 
 
-# Shared BM25 implementation (no extra packages)
-from convo_backend.analyze.semantic_matching._bm25 import BM25Index as _BM25Index
-
-
-# ---------------------------------------------------------------------------
-# Question cluster analysis — identify "confused pairs"
-# ---------------------------------------------------------------------------
-
-def _build_confusion_matrix(embeddings: torch.Tensor) -> np.ndarray:
-    """
-    Pre-compute pairwise cosine similarities between questions.
-    Used to detect questions that are semantically close (confusion risk).
-    Returns an (N x N) numpy array.
-    """
-    sims = util.pytorch_cos_sim(embeddings, embeddings).cpu().numpy()
-    np.fill_diagonal(sims, 0.0)  # ignore self-similarity
-    return sims
-
-
-# ---------------------------------------------------------------------------
-# Main matcher class
-# ---------------------------------------------------------------------------
-
 class EmbeddingSemanticQuestionMatcher:
     """
-    Hybrid (dense + sparse) question matcher with adaptive thresholds.
-
-    Dense component  : sentence-transformers cosine similarity
-    Sparse component : BM25 keyword retrieval
-    Fusion           : weighted sum via QUESTION_MATCHER_HYBRID_ALPHA (default 0.75)
-
-    Improvements over the pure-vector baseline
-    ------------------------------------------
-    1. BM25 catches literal keyword matches the vector model may miss.
-    2. Pre-computed question confusion matrix raises the gap requirement for
-       question pairs that are inherently similar, preventing false positives.
-    3. Per-pair adaptive gap thresholds (based on inter-question similarity).
-    4. Async-compatible batch detect for Smart Skip.
+    Advanced question matcher using sentence embeddings for semantic similarity.
+    Achieves higher accuracy by understanding semantic meaning rather than keyword matching.
     """
-
-    def __init__(
-        self,
-        questions: List[Dict],
-        similarity_threshold: float = 0.65,
-        language_code: Optional[str] = None,
-    ):
+    
+    def __init__(self, questions: List[Dict], similarity_threshold: float = 0.65, language_code: Optional[str] = None):
+        """
+        Initialize the matcher with questions from database.
+        
+        Args:
+            questions: List of question dicts from database
+            similarity_threshold: Minimum similarity score to consider a match (0.65 recommended for embeddings)
+        """
         self.questions = questions
-        self.question_texts = [q.get("question", "") for q in questions]
-
-        # --- Thresholds (env overrides) ---
-        def _env_float(key: str, default: float) -> float:
-            try:
-                return float(os.getenv(key, default))
-            except Exception:
-                return default
-
-        self.similarity_threshold = _env_float("QUESTION_MATCHER_THRESHOLD", similarity_threshold)
-        self.non_en_threshold     = _env_float("QUESTION_MATCHER_THRESHOLD_NON_EN", 0.56)
-        self.gap_delta            = _env_float("QUESTION_MATCHER_GAP_DELTA", 0.07)
-        self.non_en_gap_delta     = _env_float("QUESTION_MATCHER_GAP_DELTA_NON_EN", 0.02)
-        self.hybrid_alpha         = _env_float("QUESTION_MATCHER_HYBRID_ALPHA", 0.75)
-
-        self.apply_bonuses_langs: set = {
-            lang.strip().lower()
-            for lang in os.getenv("QUESTION_MATCHER_APPLY_EN_BONUSES_LANGS", "en").split(",")
-            if lang.strip()
-        }
-
-        # --- Load model (shared cache) ---
-        model_name = os.getenv("QUESTION_MATCHER_MODEL", "paraphrase-multilingual-MiniLM-L12-v2")
-        logger.info(f"[Matcher] Loading model: {model_name}")
+        # Configurable thresholds (env overrides)
+        try:
+            self.similarity_threshold = float(os.getenv('QUESTION_MATCHER_THRESHOLD', similarity_threshold))
+        except Exception:
+            self.similarity_threshold = similarity_threshold
+        # Optional lower threshold for non-English languages (tunable)
+        try:
+            self.non_en_threshold = float(os.getenv('QUESTION_MATCHER_THRESHOLD_NON_EN', '0.56'))
+        except Exception:
+            self.non_en_threshold = 0.56
+        try:
+            self.gap_delta = float(os.getenv('QUESTION_MATCHER_GAP_DELTA', '0.07'))
+        except Exception:
+            self.gap_delta = 0.07
+        try:
+            self.non_en_gap_delta = float(os.getenv('QUESTION_MATCHER_GAP_DELTA_NON_EN', '0.02'))
+        except Exception:
+            self.non_en_gap_delta = 0.02
+        # Languages where we apply English-centric bonuses/patterns (default: en)
+        self.apply_bonuses_langs = set([lang.strip().lower() for lang in os.getenv('QUESTION_MATCHER_APPLY_EN_BONUSES_LANGS', 'en').split(',') if lang.strip()])
+        self.question_texts = [q.get('question', '') for q in questions]
+        
+        # Initialize the sentence transformer model
+        # Using a smaller, faster model that still provides good accuracy
+        model_name = os.getenv('QUESTION_MATCHER_MODEL', 'paraphrase-multilingual-MiniLM-L12-v2')
+        logger.info(f"Loading sentence embedding model: {model_name}")
+        # Use shared, cached model to avoid repeated heavy loads
         self.model = _get_or_load_model(model_name)
-
-        # --- Pre-compute dense embeddings ---
-        logger.info(f"[Matcher] Encoding {len(self.question_texts)} questions…")
-        self.question_embeddings: torch.Tensor = self.model.encode(
-            self.question_texts,
+        
+        # Pre-compute embeddings for all questions
+        logger.info("Computing question embeddings...")
+        self.question_embeddings = self.model.encode(
+            self.question_texts, 
             convert_to_tensor=True,
-            show_progress_bar=False,
+            show_progress_bar=False
         )
-
-        # --- BM25 index ---
-        self._bm25 = _BM25Index(self.question_texts)
-        logger.info("[Matcher] BM25 index built")
-
-        # --- Confusion matrix: pairwise inter-question similarities ---
-        # Entries > 0.6 indicate pairs that look similar → need larger gap
-        self._confusion_matrix = _build_confusion_matrix(self.question_embeddings)
-
-        # --- Embedding cache for agent speech ---
-        self._embedding_cache: Dict[str, torch.Tensor] = {}
+        
+        # Cache for agent speech embeddings to avoid recomputation
+        self._embedding_cache = {}
         self._cache_size_limit = 100
+        
+        logger.info(f"Initialized with {len(questions)} questions")
+        
+        # Language hint from caller (authoritative if provided)
+        self._lang_hint = (language_code or '').strip().lower() or None
 
-        # --- Language hint ---
-        self._lang_hint = (language_code or "").strip().lower() or None
+        # Optional language detection (best-effort)
         self._lang_detector = None
         try:
             from langdetect import detect  # type: ignore
             self._lang_detector = detect
-            logger.info("[Matcher] Language detection enabled (langdetect)")
+            logger.info("Language detection enabled (langdetect)")
         except Exception:
-            logger.info("[Matcher] langdetect not available")
-
-        logger.info(f"[Matcher] Ready: {len(questions)} questions, hybrid_alpha={self.hybrid_alpha}")
-
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
+            logger.info("Language detection not available; proceeding without it")
+        
     def find_question_in_speech(self, agent_speech: str) -> Optional[int]:
         """
-        Detect which primary question the agent is asking.
-
-        Returns question number (1-indexed) or None if no confident match.
+        Determine which question (if any) the agent is asking using semantic embeddings.
+        
+        Args:
+            agent_speech: The agent's spoken text
+            
+        Returns:
+            Question number (1-indexed) if found, None otherwise
         """
         if not agent_speech or not agent_speech.strip():
             return None
-
+            
         agent_lower = agent_speech.lower()
-        lang = self._detect_language(agent_speech)
 
-        # Fast path: explicit numeric markers (language-aware)
-        if lang in self.apply_bonuses_langs or (lang == "unknown" and "en" in self.apply_bonuses_langs):
-            for pattern, extractor in [
+        # Detect language (best-effort)
+        lang = self._lang_hint or 'unknown'
+        if not lang and self._lang_detector:
+            try:
+                lang = self._lang_detector(agent_speech) or 'unknown'
+            except Exception:
+                lang = 'unknown'
+
+        # Check for explicit question markers (English-only patterns) when applicable
+        if lang in self.apply_bonuses_langs or (lang == 'unknown' and 'en' in self.apply_bonuses_langs):
+            explicit_patterns = [
                 (r"question (?:number )?(\d+)", lambda m: int(m.group(1))),
                 (r"(\d+)(?:st|nd|rd|th) question", lambda m: int(m.group(1))),
-            ]:
+            ]
+            for pattern, extractor in explicit_patterns:
                 match = re.search(pattern, agent_lower)
                 if match:
                     q_num = extractor(match)
                     if 1 <= q_num <= len(self.questions):
-                        logger.info(f"[Matcher] Explicit marker → Q{q_num} (lang={lang})")
+                        logger.info(f"Found explicit question marker: Q{q_num} (lang={lang})")
                         return q_num
+        
+        # Get or compute embedding for agent speech
+        agent_embedding = self._get_embedding(agent_speech)
+        
+        # Compute cosine similarities with all questions
+        similarities = util.pytorch_cos_sim(agent_embedding, self.question_embeddings)[0]
+        
+        # Find the best match with optional English-only bonuses
+        best_score = float('-inf')
+        best_match = None
+        adjusted: List[Tuple[int, float]] = []
+        for idx, score in enumerate(similarities, 1):
+            score_value = score.item()
+            bonus = 0.0
+            if lang in self.apply_bonuses_langs:
+                bonus = self._calculate_structural_bonus(agent_speech, self.question_texts[idx-1])
+            adjusted_score = score_value + bonus
+            adjusted.append((idx, adjusted_score))
+            logger.debug(f"Q{idx} - Base: {score_value:.3f}, Bonus: {bonus:.3f}, Total: {adjusted_score:.3f}, lang={lang}")
+            if adjusted_score > best_score:
+                best_score = adjusted_score
+                best_match = idx
 
-        # Hybrid scoring
-        hybrid_scores = self._compute_hybrid_scores(agent_speech, lang)
-        adjusted = self._apply_structural_bonuses(agent_speech, hybrid_scores, lang)
-
-        # Sort and pick top two for gap analysis
+        # Gap check to reduce false positives across languages
         top_two = sorted(adjusted, key=lambda x: x[1], reverse=True)[:2]
-        if not top_two:
-            return None
-
-        best_q, best_score = top_two[0]
-
-        # Adaptive gap threshold based on question confusion
-        gap_required = self._adaptive_gap(best_q, top_two, lang)
         gap_ok = True
         if len(top_two) == 2:
             gap = top_two[0][1] - top_two[1][1]
+            gap_required = self.gap_delta if (lang in self.apply_bonuses_langs or lang == 'en') else self.non_en_gap_delta
             gap_ok = gap >= gap_required
-
-        lang_threshold = (
-            self.similarity_threshold
-            if (lang in self.apply_bonuses_langs or lang == "en")
-            else self.non_en_threshold
-        )
-
+        
+        # Use language-aware thresholds
+        lang_threshold = self.similarity_threshold if (lang in self.apply_bonuses_langs or lang == 'en') else self.non_en_threshold
+        # Check if best match meets threshold and gap requirement
         if best_score >= lang_threshold and gap_ok:
-            logger.info(
-                f"[Matcher] Match → Q{best_q} (hybrid={best_score:.3f}, "
-                f"lang={lang}, gap_ok={gap_ok})"
-            )
-            return best_q
-
-        logger.debug(
-            f"[Matcher] No match. Best Q{best_q}={best_score:.3f} "
-            f"(thr={lang_threshold:.3f}, gap_ok={gap_ok})"
-        )
-        return None
-
-    async def detect_answered_questions(
-        self,
-        user_speech: str,
-        exclude_indices: set,
-        threshold: float = 0.55,
-    ) -> set:
-        """
-        Detect which (not-yet-asked) questions the participant may have
-        already answered in their response (Smart Skip).
-
-        Returns a set of 1-indexed question numbers.
-        """
-        if not user_speech or not user_speech.strip():
-            return set()
-
-        hybrid_scores = self._compute_hybrid_scores(user_speech, "unknown")
-        matched = set()
-        for q_num, score in hybrid_scores:
-            if q_num in exclude_indices:
-                continue
-            if score >= threshold:
-                matched.add(q_num)
-
-        if matched:
-            logger.info(f"[SmartSkip] Participant implicitly answered: {matched}")
-        return matched
-
-    def is_follow_up_question(self, agent_speech: str) -> bool:
-        """
-        Determine if the agent speech is a follow-up probe rather than a
-        primary question.
-        """
-        if not agent_speech or not agent_speech.strip():
-            return False
-
-        agent_lower = agent_speech.lower()
-        word_count = len(agent_lower.split())
-
-        # Pattern-based — highest precision
-        _FOLLOW_UP_PATTERNS = [
-            r"tell me more",
-            r"could you (?:elaborate|explain|describe|expand|clarify)",
-            r"can you (?:elaborate|explain|describe|expand|clarify|give)",
-            r"more (?:details|about|on that|specifically)",
-            r"go into more detail",
-            r"what do you mean",
-            r"when you (?:say|said|mentioned)",
-            r"you (?:mentioned|said|stated)",
-            r"(?:just )?to (?:clarify|confirm|understand)",
-            r"for (?:example|instance)",
-            r"such as",
-            r"like what",
-            r"can you give (?:me |us )?(?:an example|examples|a concrete)",
-            r"^(?:oh|ah|hmm|okay|alright|right|i see|got it|understood|interesting|fascinating|cool|great|good to know)",
-            r"thanks? for (?:sharing|that|explaining|clarifying)",
-            r"appreciate (?:that|you|your)",
-            r"(?:anything|something) else",
-            r"what else",
-            r"besides that|other than that",
-            r"(?:and|but) what about|how about",
-            r"no (?:worries|problem|rush)",
-            r"take your time",
-            r"that(?:'s)? (?:fine|okay|alright|interesting)",
-            r"why (?:is that|do you|did you|so)",
-            r"can you walk me through",
-            r"what specifically",
-            r"could you be more specific",
-        ]
-        for pattern in _FOLLOW_UP_PATTERNS:
-            if re.search(pattern, agent_lower):
-                return True
-
-        # Very short utterances are almost always follow-ups or acks
-        if word_count <= 5:
-            return True
-
-        # If it matches no primary question and has question markers → follow-up
-        if self.find_question_in_speech(agent_speech) is None:
-            lang = self._detect_language(agent_speech)
-            apply_q_words = lang in self.apply_bonuses_langs or (
-                lang == "unknown" and "en" in self.apply_bonuses_langs
-            )
-            q_words = ["what", "why", "how", "when", "where", "who", "which", "could", "can", "would"]
-            is_question = "?" in agent_speech or (
-                apply_q_words and any(agent_lower.startswith(w) for w in q_words)
-            )
-            if is_question and word_count < 14:
-                return True
-
-        return False
-
-    def get_similarity_scores(self, agent_speech: str) -> List[Tuple[int, float]]:
-        """Return hybrid scores for all questions sorted descending (debug)."""
-        if not agent_speech or not agent_speech.strip():
-            return []
-        lang = self._detect_language(agent_speech)
-        return sorted(
-            self._compute_hybrid_scores(agent_speech, lang),
-            key=lambda x: x[1],
-            reverse=True,
-        )
-
-    def get_similarity_scores_for_indices(
-        self, agent_speech: str, indices: List[int]
-    ) -> List[Tuple[int, float]]:
-        """Compute hybrid scores only for a subset of question indices (1-indexed)."""
-        if not agent_speech or not agent_speech.strip() or not indices:
-            return []
-        valid = sorted({i for i in indices if 1 <= i <= len(self.question_texts)})
-        lang = self._detect_language(agent_speech)
-        all_scores = dict(self._compute_hybrid_scores(agent_speech, lang))
-        return sorted(
-            [(q, all_scores[q]) for q in valid if q in all_scores],
-            key=lambda x: x[1],
-            reverse=True,
-        )
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
-
-    def _detect_language(self, text: str) -> str:
-        if self._lang_hint:
-            return self._lang_hint
-        if self._lang_detector:
-            try:
-                return self._lang_detector(text) or "unknown"
-            except Exception:
-                pass
-        return "unknown"
-
+            logger.info(f"Semantic match found: Q{best_match} (score: {best_score:.3f}, lang={lang})")
+            return best_match
+        else:
+            logger.debug(f"No match found. Best: {best_score:.3f} < thr {lang_threshold} or gap failed (lang={lang})")
+            return None
+    
     def _get_embedding(self, text: str) -> torch.Tensor:
+        """Get or compute embedding for text with caching."""
+        # Check cache
         if text in self._embedding_cache:
             return self._embedding_cache[text]
-        emb = self.model.encode(text, convert_to_tensor=True, show_progress_bar=False)
-        if len(self._embedding_cache) >= self._cache_size_limit:
-            self._embedding_cache.pop(next(iter(self._embedding_cache)))
-        self._embedding_cache[text] = emb
-        return emb
-
-    def _compute_hybrid_scores(
-        self, query: str, lang: str
-    ) -> List[Tuple[int, float]]:
-        """
-        Compute hybrid scores for all questions.
-
-        Returns list of (1-indexed question number, hybrid_score).
-        """
-        # Dense
-        q_emb = self._get_embedding(query)
-        vec_scores = util.pytorch_cos_sim(q_emb, self.question_embeddings)[0].cpu().numpy()
-
-        # Sparse BM25
-        bm25_scores = self._bm25.score(query)  # normalised [0, 1]
-
-        # Weighted fusion
-        alpha = self.hybrid_alpha
-        hybrid = alpha * vec_scores + (1.0 - alpha) * bm25_scores
-
-        return [(idx + 1, float(hybrid[idx])) for idx in range(len(hybrid))]
-
-    def _apply_structural_bonuses(
-        self,
-        agent_speech: str,
-        scores: List[Tuple[int, float]],
-        lang: str,
-    ) -> List[Tuple[int, float]]:
-        """Add small structural bonuses for English-like languages."""
-        if lang not in self.apply_bonuses_langs and not (
-            lang == "unknown" and "en" in self.apply_bonuses_langs
-        ):
-            return scores
-
-        result = []
-        for q_num, score in scores:
-            q_text = self.question_texts[q_num - 1]
-            bonus = self._calculate_structural_bonus(agent_speech, q_text)
-            result.append((q_num, score + bonus))
-        return result
-
-    def _adaptive_gap(
-        self,
-        best_q: int,
-        top_two: List[Tuple[int, float]],
-        lang: str,
-    ) -> float:
-        """
-        Return the minimum required gap between top-1 and top-2 scores.
-
-        If the top-2 questions are inherently similar (confusion matrix ≥ 0.6),
-        require a larger gap to avoid false positives.
-        """
-        base_gap = (
-            self.gap_delta
-            if (lang in self.apply_bonuses_langs or lang == "en")
-            else self.non_en_gap_delta
+        
+        # Compute embedding
+        embedding = self.model.encode(
+            text, 
+            convert_to_tensor=True,
+            show_progress_bar=False
         )
+        
+        # Update cache (with size limit)
+        if len(self._embedding_cache) >= self._cache_size_limit:
+            # Remove oldest entry (simple FIFO)
+            self._embedding_cache.pop(next(iter(self._embedding_cache)))
+        
+        self._embedding_cache[text] = embedding
+        return embedding
 
-        if len(top_two) < 2:
-            return base_gap
-
-        second_q = top_two[1][0]
-        # confusion_matrix is 0-indexed; questions are 1-indexed
-        i, j = best_q - 1, second_q - 1
-        if 0 <= i < len(self._confusion_matrix) and 0 <= j < len(self._confusion_matrix[i]):
-            inter_sim = float(self._confusion_matrix[i][j])
-            if inter_sim >= 0.70:
-                return base_gap + 0.08   # high confusion → raise bar
-            elif inter_sim >= 0.55:
-                return base_gap + 0.04   # moderate confusion → small raise
-
-        return base_gap
-
+    def get_similarity_scores_for_indices(self, agent_speech: str, indices: List[int]) -> List[Tuple[int, float]]:
+        """
+        Compute similarity scores only for a subset of question indices (1-indexed).
+        Returns list of (question_number, score) sorted by score desc.
+        """
+        if not agent_speech or not agent_speech.strip() or not indices:
+            return []
+        # Convert to 0-indexed unique valid indices within range
+        valid = sorted({i-1 for i in indices if 1 <= i <= len(self.question_texts)})
+        if not valid:
+            return []
+        agent_embedding = self._get_embedding(agent_speech)
+        # Select subset of question embeddings
+        subset = torch.stack([self.question_embeddings[i] for i in valid]) if len(valid) > 1 else self.question_embeddings[valid[0]].unsqueeze(0)
+        similarities = util.pytorch_cos_sim(agent_embedding, subset)[0]
+        scores: List[Tuple[int, float]] = []
+        for idx_in_subset, score in enumerate(similarities, 0):
+            q_num = valid[idx_in_subset] + 1
+            scores.append((q_num, score.item()))
+        return sorted(scores, key=lambda x: x[1], reverse=True)
+    
     def _calculate_structural_bonus(self, agent_speech: str, question: str) -> float:
         """
-        Small keyword-overlap bonus for English structural patterns.
-        Kept intentionally light so BM25 does most of the sparse work.
+        Calculate bonus score based on structural similarities.
+        This helps when the model paraphrases but keeps key structural elements.
         """
         agent_lower = agent_speech.lower()
         question_lower = question.lower()
         bonus = 0.0
-
-        # "One word" marker is very distinctive
-        if "one word" in question_lower and (
-            "one word" in agent_lower or "single word" in agent_lower
-        ):
-            return 0.12  # early return — no need to check further
-
-        if "compare" in question_lower and re.search(
-            r"\b(?:compare|comparison|versus|vs)\b", agent_lower
-        ):
+        
+        # Bonus for "one word" questions (very distinctive)
+        if "one word" in question_lower and ("one word" in agent_lower or "single word" in agent_lower):
+            bonus += 0.15
+        
+        # Bonus for comparison questions
+        if "compare" in question_lower and ("compare" in agent_lower or "comparison" in agent_lower or "versus" in agent_lower):
+            bonus += 0.10
+        
+        # Bonus for suggestion/improvement questions
+        if ("suggest" in question_lower or "improve" in question_lower) and \
+           ("suggest" in agent_lower or "improve" in agent_lower or "recommend" in agent_lower):
+            bonus += 0.10
+        
+        # Bonus for initial/first questions
+        if ("initial" in question_lower or "first" in question_lower) and \
+           ("initial" in agent_lower or "first" in agent_lower or "begin" in agent_lower):
+            bonus += 0.10
+        
+        # Bonus for choice questions (either/or)
+        if " or " in question_lower and " or " in agent_lower:
             bonus += 0.08
-
-        if ("suggest" in question_lower or "improve" in question_lower) and re.search(
-            r"\b(?:suggest|improve|recommend|add|remove)\b", agent_lower
-        ):
-            bonus += 0.08
-
-        if ("scale" in question_lower or "rate" in question_lower or "rating" in question_lower) and re.search(
-            r"\b(?:scale|rate|rating|score)\b", agent_lower
-        ):
-            bonus += 0.08
-
-        frequency_words = {"daily", "weekly", "monthly", "occasionally", "often", "frequently"}
-        if any(w in question_lower for w in frequency_words) and any(
-            w in agent_lower for w in frequency_words
-        ):
-            bonus += 0.07
-
-        return min(bonus, 0.18)  # cap total structural bonus
+        
+        # Bonus for rating/scale questions
+        if ("scale" in question_lower or "rate" in question_lower or "rating" in question_lower) and \
+           ("scale" in agent_lower or "rate" in agent_lower or "rating" in agent_lower):
+            bonus += 0.10
+            
+        # Bonus for frequency questions (daily, weekly, etc.)
+        frequency_words = ["daily", "weekly", "monthly", "occasionally", "often", "frequently"]
+        if any(word in question_lower for word in frequency_words) and \
+           any(word in agent_lower for word in frequency_words):
+            bonus += 0.10
+        
+        return bonus
+    
+    def is_follow_up_question(self, agent_speech: str) -> bool:
+        """
+        Determine if the agent's speech is a follow-up question.
+        Uses both pattern matching and semantic analysis.
+        """
+        if not agent_speech or not agent_speech.strip():
+            return False
+            
+        agent_lower = agent_speech.lower()
+        
+        # Quick pattern-based detection for common follow-ups
+        follow_up_patterns = [
+            # Elaboration requests
+            r"tell me more",
+            r"could you (elaborate|explain|describe|expand|clarify)",
+            r"can you (elaborate|explain|describe|expand|clarify)",
+            r"more (details|about|on that|specifically)",
+            r"go into more detail",
+            
+            # Clarification
+            r"what do you mean",
+            r"when you (say|said|mentioned)",
+            r"you (mentioned|said|stated)",
+            r"to clarify",
+            r"just to (clarify|confirm|understand)",
+            
+            # Examples and specifics
+            r"for (example|instance)",
+            r"such as",
+            r"like what",
+            r"can you give (me |us )?(an example|examples)",
+            
+            # Acknowledgments and continuations
+            r"^(oh|ah|hmm|okay|alright|right|i see|got it|understood)",
+            r"^(interesting|fascinating|cool|great|good to know)",
+            r"thanks for (sharing|that|explaining|clarifying)",
+            r"thank you for",
+            r"appreciate (that|you|your)",
+            
+            # Follow-up indicators
+            r"(anything|something) else",
+            r"what else",
+            r"besides that",
+            r"other than that",
+            r"(and|but) what about",
+            r"how about",
+            
+            # Comfort phrases
+            r"no (worries|problem|rush)",
+            r"take your time",
+            r"whenever you're ready",
+            r"that's (fine|okay|alright)",
+        ]
+        
+        # Check patterns
+        for pattern in follow_up_patterns:
+            if re.search(pattern, agent_lower):
+                logger.debug(f"Detected follow-up pattern: {pattern}")
+                return True
+        
+        # Length-based heuristic for very short responses
+        word_count = len(agent_lower.split())
+        if word_count <= 5:
+            # Very short utterances are often follow-ups
+            short_indicators = ['i see', 'oh', 'okay', 'alright', 'interesting', 'cool', 
+                              'great', 'thanks', 'got it', 'understood', 'right']
+            if any(phrase in agent_lower for phrase in short_indicators):
+                logger.debug("Detected short follow-up response")
+                return True
+        
+        # Semantic check: Compare against common follow-up templates
+        # Only do this if no main question was detected
+        if self.find_question_in_speech(agent_speech) is None:
+            # Check if it's a question (has question mark or question words)
+            question_words = ['what', 'why', 'how', 'when', 'where', 'who', 'which', 'could', 'can', 'would']
+            # Only apply English question_words heuristic for English
+            apply_qwords = False
+            lang = self._lang_hint or 'unknown'
+            if not lang and self._lang_detector:
+                try:
+                    lang = self._lang_detector(agent_speech) or 'unknown'
+                except Exception:
+                    lang = 'unknown'
+            if lang in self.apply_bonuses_langs or (lang == 'unknown' and 'en' in self.apply_bonuses_langs):
+                apply_qwords = True
+            is_question = '?' in agent_speech or (apply_qwords and any(agent_lower.startswith(word) for word in question_words))
+            
+            # If it's a short question without matching a main question, likely a follow-up
+            if is_question and word_count < 12:
+                logger.debug("Detected short follow-up question (semantic)")
+                return True
+        
+        return False
+    
+    def get_similarity_scores(self, agent_speech: str) -> List[Tuple[int, float]]:
+        """
+        Get similarity scores for all questions (useful for debugging).
+        
+        Returns:
+            List of (question_number, score) tuples sorted by score
+        """
+        if not agent_speech or not agent_speech.strip():
+            return []
+        
+        agent_embedding = self._get_embedding(agent_speech)
+        similarities = util.pytorch_cos_sim(agent_embedding, self.question_embeddings)[0]
+        
+        scores = []
+        for idx, score in enumerate(similarities, 1):
+            score_value = score.item()
+            scores.append((idx, score_value))
+        
+        return sorted(scores, key=lambda x: x[1], reverse=True)

@@ -473,13 +473,13 @@ async def monitor_interview_completion(
     config = config or TrackerConfig()
     
     try:
-        start_time = asyncio.get_running_loop().time()
+        start_time = asyncio.get_event_loop().time()
         check_interval = 10  # Check every 10 seconds instead of 5
-
+        
         while len(questions_completed) < len(questions):
             await asyncio.sleep(check_interval)
-
-            elapsed = asyncio.get_running_loop().time() - start_time
+            
+            elapsed = asyncio.get_event_loop().time() - start_time
             
             # Check timeout
             if elapsed > config.completion_timeout:
