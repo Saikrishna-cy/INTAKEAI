@@ -11,9 +11,6 @@ from livekit import api
 
 load_dotenv(dotenv_path=".env.local")
 
-import pytest
-
-@pytest.mark.skip(reason="Requires real LiveKit credentials (.env.local)")
 async def test_agent_startup():
     """Create a test room to trigger agent startup and measure timing."""
     

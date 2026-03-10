@@ -71,8 +71,8 @@ def test_actual_website_questions():
         print(f"  Threshold: {debug_info['threshold']}")
         print(f"  Top similarities:")
         for sim in debug_info['similarities'][:3]:
-            match_indicator = "→" if sim['above_threshold'] else " "
-            print(f"    {match_indicator} Q{sim['question_num']}: {sim['total']:.4f} - {sim['question_text'][:40]}...")
+            match_indicator = "→" if sim['matches_threshold'] else " "
+            print(f"    {match_indicator} Q{sim['question_num']}: {sim['total_score']:.4f} - {sim['question_text'][:40]}...")
     
     print("\n" + "="*70)
     print("SUMMARY")
@@ -87,7 +87,7 @@ def test_actual_website_questions():
         all_scores = []
         for speech in website_speeches_from_logs:
             debug = matcher.get_debug_info(speech)
-            top_score = debug['similarities'][0]['total']
+            top_score = debug['similarities'][0]['total_score']
             all_scores.append(top_score)
         
         min_score = min(all_scores)

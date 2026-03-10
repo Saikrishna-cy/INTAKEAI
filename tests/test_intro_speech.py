@@ -52,7 +52,7 @@ def test_expected_agent_questions():
         debug = matcher.get_debug_info(english_q)
         print(f"  Similarity scores:")
         for sim in debug['similarities'][:3]:
-            print(f"    Q{sim['question_num']}: {sim['total']:.4f}")
+            print(f"    Q{sim['question_num']}: {sim['total_score']:.4f}")
     
     print("\n" + "="*70)
     print("PROBLEM IDENTIFIED")
@@ -97,7 +97,7 @@ The issue is likely that:
             print(f"  ✗ Detected as Q{detected}")
             
         debug = matcher.get_debug_info(speech)
-        best_score = debug['similarities'][0]['total']
+        best_score = debug['similarities'][0]['total_score']
         print(f"  Best score: {best_score:.4f} (threshold: {debug['threshold']})")
 
 if __name__ == "__main__":

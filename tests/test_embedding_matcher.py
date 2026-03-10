@@ -34,7 +34,7 @@ app_questions = [
     {'question': 'Would you use this app daily, weekly, or occasionally?', 'order': 4}
 ]
 
-def run_study(study_name: str, questions: list, test_speeches: list):
+def test_study(study_name: str, questions: list, test_speeches: list):
     """Test a specific study's questions"""
     print(f"\n{'='*70}")
     print(f"Testing: {study_name}")
@@ -199,17 +199,17 @@ def main():
     
     # Test hamburger study
     print("\n[1/3] Testing Hamburger Study...")
-    accuracy1 = run_study("Hamburger Study", hamburger_questions, hamburger_speeches)
+    accuracy1 = test_study("Hamburger Study", hamburger_questions, hamburger_speeches)
     results.append(("Hamburger Study", accuracy1))
     
     # Test coffee study
     print("\n[2/3] Testing Coffee Study...")
-    accuracy2 = run_study("Coffee Study", coffee_questions, coffee_speeches)
+    accuracy2 = test_study("Coffee Study", coffee_questions, coffee_speeches)
     results.append(("Coffee Study", accuracy2))
     
     # Test app usability study
     print("\n[3/3] Testing App Usability Study...")
-    accuracy3 = run_study("App Usability Study", app_questions, app_speeches)
+    accuracy3 = test_study("App Usability Study", app_questions, app_speeches)
     results.append(("App Study", accuracy3))
     
     # Summary

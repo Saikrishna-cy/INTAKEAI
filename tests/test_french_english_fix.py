@@ -52,7 +52,7 @@ def test_production_scenario():
             # Get debug info
             debug = matcher.get_debug_info(speech)
             print(f"   Threshold: {debug['threshold']}")
-            print(f"   Best match score: {debug['similarities'][0]['total']:.3f}")
+            print(f"   Best match score: {debug['similarities'][0]['total_score']:.3f}")
             print(f"   Recommendation: {debug['recommendation']}")
     
     print("\n" + "="*70)

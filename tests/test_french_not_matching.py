@@ -43,10 +43,10 @@ def test_french_matching():
         print(f"Detected: Q{result}" if result else "NO MATCH")
         
         debug = matcher_fr.get_debug_info(speech)
-        print(f"Best score: {debug['similarities'][0]['total']:.3f} (threshold: {debug['threshold']})")
+        print(f"Best score: {debug['similarities'][0]['total_score']:.3f} (threshold: {debug['threshold']})")
         print(f"Top 3 matches:")
         for sim in debug['similarities'][:3]:
-            print(f"  Q{sim['question_num']}: {sim['total']:.3f}")
+            print(f"  Q{sim['question_num']}: {sim['total_score']:.3f}")
     
     # Now test cross-language (English participant, French questions)
     print("\n" + "="*70)
@@ -71,7 +71,7 @@ def test_french_matching():
         print(f"Expected: Q{i}")
         
         debug = matcher_cross.get_debug_info(speech)
-        print(f"Best score: {debug['similarities'][0]['total']:.3f} (threshold: {debug['threshold']})")
+        print(f"Best score: {debug['similarities'][0]['total_score']:.3f} (threshold: {debug['threshold']})")
     
     print("\n" + "="*70)
     print("ANALYSIS")

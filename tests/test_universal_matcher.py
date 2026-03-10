@@ -13,7 +13,7 @@ from typing import List, Dict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Test with different providers
-def run_provider(provider_type: str):
+def test_provider(provider_type: str):
     """Test with a specific provider type."""
     print(f"\n{'='*70}")
     print(f"Testing with {provider_type.upper()} provider")
@@ -125,7 +125,7 @@ def run_provider(provider_type: str):
                         debug = await matcher.get_debug_info_async(speech)
                         if debug.get("similarities"):
                             print(f"   Top match: Q{debug['similarities'][0]['question_num']} "
-                                  f"(score: {debug['similarities'][0]['total']:.3f})")
+                                  f"(score: {debug['similarities'][0]['total_score']:.3f})")
             
             # Cleanup
             await matcher.close()
@@ -148,8 +148,8 @@ def test_fallback():
     os.environ["EMBEDDING_PROVIDER"] = "hybrid"
     
     async def test_fallback_scenario():
-        from convo_backend.embeddings.factory import EmbeddingProviderFactory
-        from convo_backend.embeddings.config import EmbeddingConfig
+        from src.embeddings.factory import EmbeddingProviderFactory
+        from src.embeddings.config import EmbeddingConfig
         
         # Create config for hybrid (will fallback to local if no API key)
         config = EmbeddingConfig.from_env()
@@ -206,8 +206,8 @@ def compare_providers():
         os.environ["EMBEDDING_PROVIDER"] = provider_type
         
         try:
-            from convo_backend.embeddings.factory import EmbeddingProviderFactory
-            from convo_backend.embeddings.config import EmbeddingConfig
+            from src.embeddings.factory import EmbeddingProviderFactory
+            from src.embeddings.config import EmbeddingConfig
             
             config = EmbeddingConfig.from_env()
             provider = EmbeddingProviderFactory.create_provider(config)
@@ -265,14 +265,14 @@ def main():
     
     # Test local provider (should always work)
     print("\n1. Testing LOCAL provider...")
-    if not run_provider("local"):
+    if not test_provider("local"):
         all_passed = False
         print("⚠️ Local provider tests failed")
     
     # Test OpenAI provider (may fail if API key not set)
     print("\n2. Testing OPENAI provider...")
     try:
-        if not run_provider("openai"):
+        if not test_provider("openai"):
             print("⚠️ OpenAI provider tests failed (this is OK if API key not configured)")
     except Exception as e:
         print(f"⚠️ OpenAI provider not available: {e}")

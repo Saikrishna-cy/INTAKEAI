@@ -31,7 +31,7 @@ TEST_CONFIGS = [
     }
 ]
 
-async def run_configuration(config: Dict) -> Dict:
+async def test_configuration(config: Dict) -> Dict:
     """Test a specific configuration."""
     
     # Check if we should skip
@@ -255,7 +255,7 @@ async def main():
         print(f"\n📊 Testing: {config['name']}")
         print("-"*40)
         
-        result = await run_configuration(config)
+        result = await test_configuration(config)
         all_results.append(result)
         
         if result["status"] == "SUCCESS":

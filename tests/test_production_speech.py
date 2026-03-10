@@ -66,7 +66,7 @@ def test_production_speech():
         print(f"  Threshold: {debug_info['threshold']}")
         print(f"  Top similarities:")
         for sim in debug_info['similarities'][:3]:
-            print(f"    Q{sim['question_num']}: {sim['total']:.4f} - {sim['question_text'][:30]}...")
+            print(f"    Q{sim['question_num']}: {sim['total_score']:.4f} - {sim['question_text'][:30]}...")
     
     print("\n" + "="*70)
     print("ANALYSIS")
@@ -86,7 +86,7 @@ def test_production_speech():
         print(f"{status} Q{expected_q}: {speech}")
         if detected != expected_q:
             debug = matcher.get_debug_info(speech)
-            print(f"   Got Q{detected}, best score: {debug['similarities'][0]['total']:.4f}")
+            print(f"   Got Q{detected}, best score: {debug['similarities'][0]['total_score']:.4f}")
 
 if __name__ == "__main__":
     test_production_speech()

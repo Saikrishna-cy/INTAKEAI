@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 class TestComplexScenarios:
     """Tests for complex multi-component scenarios"""
     
+    @pytest.mark.asyncio
     async def test_cleanup_with_pending_speech_synthesis(self):
         """
         Test cleanup when OpenAI is mid-speech synthesis.
@@ -78,6 +79,7 @@ class TestComplexScenarios:
         assert synthesis_cancelled, "Speech synthesis should be cancelled"
         assert websocket_closed, "WebSocket should be closed"
         
+    @pytest.mark.asyncio
     async def test_cleanup_with_queued_responses(self):
         """
         Test cleanup when multiple responses are queued.
@@ -130,9 +132,11 @@ class TestComplexScenarios:
         except asyncio.CancelledError:
             pass
             
-        # Queue should be cleared after cancellation
+        # Queue should be cleared
         assert response_queue.empty(), "Queue should be empty after cleanup"
+        assert len(responses_processed) < 5, "Not all responses should be processed"
         
+    @pytest.mark.asyncio
     async def test_cleanup_during_model_inference(self):
         """
         Test cleanup while model is performing inference.
@@ -198,6 +202,7 @@ class TestComplexScenarios:
 class TestMemoryManagement:
     """Tests for memory leak prevention and cleanup"""
     
+    @pytest.mark.asyncio
     async def test_circular_reference_cleanup(self):
         """
         Test that circular references are properly broken during cleanup.
@@ -239,6 +244,7 @@ class TestMemoryManagement:
         assert weak_root() is None, "Root should be garbage collected"
         assert weak_child1() is None, "Child should be garbage collected"
         
+    @pytest.mark.asyncio
     async def test_event_handler_memory_leak(self):
         """
         Test that event handlers don't cause memory leaks.
@@ -288,6 +294,7 @@ class TestMemoryManagement:
         assert handler_collected, "Handler should be garbage collected"
         assert len(emitter.handlers) == 0, "No handlers should remain"
         
+    @pytest.mark.asyncio
     async def test_large_buffer_cleanup(self):
         """
         Test cleanup of large audio/video buffers.
@@ -337,6 +344,7 @@ class TestMemoryManagement:
 class TestConcurrency:
     """Tests for concurrent operations and thread safety"""
     
+    @pytest.mark.asyncio
     async def test_cleanup_thread_safety(self):
         """
         Test that cleanup is thread-safe.
@@ -354,11 +362,25 @@ class TestConcurrency:
                 cleanup_count += 1
                 await asyncio.sleep(0.01)
                 
-        # Run cleanup concurrently using gather (avoids deadlock from asyncio.run in threads)
-        await asyncio.gather(*[thread_safe_cleanup() for _ in range(10)])
+        # Run cleanup from multiple threads
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            loop = asyncio.get_event_loop()
+            
+            futures = []
+            for _ in range(10):
+                future = loop.run_in_executor(
+                    executor,
+                    lambda: asyncio.run(thread_safe_cleanup())
+                )
+                futures.append(future)
+                
+            # Wait for all to complete
+            for future in futures:
+                await asyncio.wrap_future(future)
                 
         assert cleanup_count == 10, "All cleanup calls should complete"
         
+    @pytest.mark.asyncio
     async def test_concurrent_event_emission(self):
         """
         Test handling of concurrent events during cleanup.
@@ -391,6 +413,7 @@ class TestConcurrency:
         event_indices = [data["index"] for _, data in events_received]
         assert len(set(event_indices)) == 100, "No duplicate events"
         
+    @pytest.mark.asyncio
     async def test_cleanup_with_background_threads(self):
         """
         Test cleanup when background threads are running.
@@ -448,6 +471,7 @@ class TestConcurrency:
 class TestErrorPropagation:
     """Tests for error propagation and handling"""
     
+    @pytest.mark.asyncio
     async def test_critical_error_propagation(self):
         """
         Test that critical errors are properly propagated.
@@ -468,6 +492,7 @@ class TestErrorPropagation:
             
         assert "Critical failure" in str(exc_info.value)
         
+    @pytest.mark.asyncio
     async def test_non_critical_error_handling(self):
         """
         Test that non-critical errors are logged but don't stop cleanup.
@@ -498,6 +523,7 @@ class TestErrorPropagation:
         assert "Network temporarily unavailable" in warnings_logged[0]
         assert cleanup_completed, "Cleanup should complete despite warnings"
         
+    @pytest.mark.asyncio
     async def test_error_context_preservation(self):
         """
         Test that error context is preserved through cleanup chain.
@@ -530,6 +556,7 @@ class TestErrorPropagation:
 class TestRecoveryMechanisms:
     """Tests for recovery and retry mechanisms"""
     
+    @pytest.mark.asyncio
     async def test_openai_retry_handler(self):
         """
         Test OpenAI response retry handler functionality.
@@ -567,6 +594,7 @@ class TestRecoveryMechanisms:
         assert len(retry_attempts) == max_retries
         assert retry_attempts == [1, 2, 3]
         
+    @pytest.mark.asyncio
     async def test_connection_recovery(self):
         """
         Test connection recovery mechanisms.
@@ -601,6 +629,7 @@ class TestRecoveryMechanisms:
         assert connection_successful
         assert len(connection_attempts) == 3
         
+    @pytest.mark.asyncio
     async def test_partial_cleanup_recovery(self):
         """
         Test recovery when cleanup partially fails.
@@ -654,6 +683,7 @@ class TestRecoveryMechanisms:
 class TestStateConsistency:
     """Tests for maintaining state consistency during cleanup"""
     
+    @pytest.mark.asyncio
     async def test_state_snapshot_before_cleanup(self):
         """
         Test that state is captured before cleanup begins.
@@ -692,6 +722,7 @@ class TestStateConsistency:
         assert state_snapshot["current_question"] == 3
         assert len(state_snapshot["transcript"]) == 5
         
+    @pytest.mark.asyncio
     async def test_atomic_state_updates(self):
         """
         Test that state updates are atomic during cleanup.
@@ -738,6 +769,7 @@ class TestStateConsistency:
         # State should be unchanged from last successful update
         assert state.state["questions_remaining"] == 5  # Original value
         
+    @pytest.mark.asyncio
     async def test_state_persistence_across_errors(self):
         """
         Test that essential state persists even when errors occur.
@@ -775,6 +807,7 @@ class TestStateConsistency:
 class TestPerformanceBenchmarks:
     """Performance benchmarks for cleanup operations"""
     
+    @pytest.mark.asyncio
     async def test_cleanup_performance_baseline(self):
         """
         Establish baseline performance for cleanup.
@@ -814,6 +847,7 @@ class TestPerformanceBenchmarks:
         for step_name, duration in metrics["steps"]:
             logger.info(f"Step '{step_name}' took {duration:.3f}s")
             
+    @pytest.mark.asyncio
     async def test_cleanup_scalability(self):
         """
         Test cleanup performance with many resources.
