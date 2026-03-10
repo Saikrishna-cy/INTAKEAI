@@ -10,10 +10,13 @@ from unittest.mock import Mock, patch, AsyncMock
 import os
 import sys
 
-from convo_backend.embeddings.providers.base import EmbeddingProvider
-from convo_backend.embeddings.providers.local_provider import LocalEmbeddingProvider
-from convo_backend.embeddings.providers.openai_provider import OpenAIEmbeddingProvider
-from convo_backend.embeddings.providers.hybrid_provider import HybridEmbeddingProvider
+# Add parent directory to path
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from src.embeddings.providers.base import EmbeddingProvider
+from src.embeddings.providers.local_provider import LocalEmbeddingProvider
+from src.embeddings.providers.openai_provider import OpenAIEmbeddingProvider
+from src.embeddings.providers.hybrid_provider import HybridEmbeddingProvider
 
 
 class TestLocalProvider(unittest.TestCase):

@@ -3,7 +3,9 @@
 
 import sys
 import os
-from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_enhanced import EmbeddingSemanticQuestionMatcher
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from analyze.semantic_matching.embedding_semantic_matcher_enhanced import EmbeddingSemanticQuestionMatcher
 import json
 
 # German study questions
@@ -34,14 +36,14 @@ debug = matcher.get_debug_info(speech)
 
 print("All similarity scores:")
 for sim in debug['similarities']:
-    print(f"  Q{sim['question_num']}: {sim['total']:.4f} - {sim['question_text']}")
+    print(f"  Q{sim['question_num']}: {sim['total_score']:.4f} - {sim['question_text']}")
 
 print(f"\nThreshold: {debug['threshold']}")
 print(f"Gap delta: {debug['gap_delta']}")
 
 # Check gap between top 2
 top_two = debug['similarities'][:2]
-gap = top_two[0]['total'] - top_two[1]['total']
+gap = top_two[0]['total_score'] - top_two[1]['total_score']
 print(f"\nGap between Q{top_two[0]['question_num']} and Q{top_two[1]['question_num']}: {gap:.4f}")
 print(f"Gap requirement: {debug['gap_delta']}")
 print(f"Gap check passed: {gap >= debug['gap_delta']}")

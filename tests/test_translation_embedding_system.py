@@ -22,8 +22,11 @@ init()
 # Load environment variables
 load_dotenv('.env.local')
 
-from convo_backend.collect.translation.background_translator import BackgroundTranslationService
-from convo_backend.storage.caching.embeddings_cache import get_or_create_question_embeddings
+# Add the src directory to path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from collect.translation.background_translator import BackgroundTranslationService
+from storage.caching.embeddings_cache import get_or_create_question_embeddings
 from supabase import create_client
 
 class TestRunner:
