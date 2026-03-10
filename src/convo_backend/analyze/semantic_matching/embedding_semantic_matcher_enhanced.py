@@ -216,45 +216,16 @@ class EmbeddingSemanticQuestionMatcher:
         """
         Smart Skip: detect which future questions the user already answered.
 
-        Splits the utterance into clause-level chunks and scores each chunk
-        independently, then takes the max score per question.  This prevents
-        multi-topic utterances from diluting the embedding of a specific topic
-        that directly answers a future question (e.g. "I love the layout and
-        purple is my favourite colour" would score poorly as a whole against
-        "What are your favourite colours?" but the clause "purple is my
-        favourite colour" scores well above threshold).
-
-        Returns a set of 1-indexed question numbers where at least one chunk
-        scored >= threshold.
+        Scores the user's utterance against all non-excluded questions.
+        Returns a set of 1-indexed question numbers that scored >= threshold.
         """
         if not user_speech or not user_speech.strip():
             return set()
 
-        # Split on sentence boundaries and common clause connectors.
-        # Keep chunks >= 4 words so one-word fillers ("yeah", "so") are ignored.
-        raw_chunks = re.split(r'[.!?;]|\s+(?:and|but|because|so|since|although|though|while|when)\s+', user_speech)
-        chunks = [c.strip() for c in raw_chunks if len(c.strip().split()) >= 4]
-        if not chunks:
-            chunks = [user_speech]
-
-        best_scores: dict = {}
-        for chunk in chunks:
-            # Use vector-only scores for smart skip: BM25 penalises user answers that don't
-            # share vocabulary with the question (e.g. user says "purple is my fav colour"
-            # vs Q "which app colours do you like?" — "app" missing from answer tanks BM25).
-            for q, score in self._compute_vector_scores(chunk):
-                if score > best_scores.get(q, 0.0):
-                    best_scores[q] = score
-
-        # Log all candidate scores above a low floor so threshold tuning is visible in logs.
-        candidates = {q: s for q, s in best_scores.items() if q not in exclude_indices and s >= 0.35}
-        if candidates:
-            top = sorted(candidates.items(), key=lambda x: -x[1])
-            logger.debug(f"[Enhanced/SmartSkip] Candidate scores (threshold={threshold}): {top}")
-
-        matched = {q for q, score in best_scores.items() if q not in exclude_indices and score >= threshold}
+        hybrid = self._compute_hybrid_scores(user_speech)
+        matched = {q for q, score in hybrid if q not in exclude_indices and score >= threshold}
         if matched:
-            logger.info(f"[Enhanced/SmartSkip] Pre-answered questions: {matched} (chunk-level scoring, {len(chunks)} chunks)")
+            logger.info(f"[Enhanced/SmartSkip] Pre-answered questions: {matched}")
         return matched
 
     def add_dynamic_question(self, question_text: str, question_index: int) -> None:
