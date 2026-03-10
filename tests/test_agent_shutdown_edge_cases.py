@@ -843,9 +843,9 @@ class TestPerformanceBenchmarks:
         ratio_100_to_10 = time_100 / time_10
         ratio_1000_to_100 = time_1000 / time_100
         
-        # Allow some variance but should be roughly linear (wide bounds for OS timer resolution)
-        assert 5 < ratio_100_to_10 < 20, f"Scaling ratio 100:10 = {ratio_100_to_10}"
-        assert 5 < ratio_1000_to_100 < 20, f"Scaling ratio 1000:100 = {ratio_1000_to_100}"
+        # Allow some variance but should be roughly linear
+        assert 5 < ratio_100_to_10 < 15, f"Scaling ratio 100:10 = {ratio_100_to_10}"
+        assert 5 < ratio_1000_to_100 < 15, f"Scaling ratio 1000:100 = {ratio_1000_to_100}"
 
 
 if __name__ == "__main__":
