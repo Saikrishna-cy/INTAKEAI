@@ -368,3 +368,82 @@ async def fetch_study_and_questions_with_translations_async(participant_id: str)
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _fetch_with_translations_sync)
+
+
+async def save_chat_transcript_async(
+    participant_id: str,
+    transcript_payload: dict,
+    participant_language: str,
+    status: str = "active",
+    is_complete: bool = False,
+) -> None:
+    """
+    Persist the current chat interview transcript snapshot to storage.
+
+    This stores chat interviews in the existing studies_participant_responses row
+    so downstream systems can access a transcript-like artifact without requiring
+    a separate schema for chat mode.
+
+    Updated fields
+    --------------
+    - transcript
+    - mode = "chat"
+    - language
+    - status
+    - is_complete
+
+    Parameters
+    ----------
+    participant_id : str
+        ID from studies_participant_responses.id
+
+    transcript_payload : dict
+        Normalized transcript-like payload for chat mode.
+
+    participant_language : str
+        Active participant language for the interview.
+
+    status : str, default="active"
+        Current session status, e.g. "active", "completed", "closed".
+
+    is_complete : bool, default=False
+        Whether the interview is fully completed.
+    """
+    if not participant_id or not str(participant_id).strip():
+        raise ValueError("participant_id must be a non-empty string")
+
+    if not isinstance(transcript_payload, dict):
+        raise ValueError("transcript_payload must be a dictionary")
+
+    normalized_language = (participant_language or "en").strip().lower()
+    normalized_status = (status or "active").strip().lower()
+
+    def _save_chat_transcript_sync() -> None:
+        supabase_client = _get_supabase_client()
+
+        response = (
+            supabase_client
+            .table("studies_participant_responses")
+            .update({
+                "transcript": transcript_payload,
+                "mode": "chat",
+                "language": normalized_language,
+                "status": normalized_status,
+                "is_complete": is_complete,
+            })
+            .eq("id", participant_id)
+            .execute()
+        )
+
+        if not response.data:
+            logger.warning(
+                f"No participant response row updated while saving chat transcript for participant_id={participant_id}"
+            )
+        else:
+            logger.info(
+                f"Saved chat transcript snapshot for participant_id={participant_id}, "
+                f"status={normalized_status}, is_complete={is_complete}"
+            )
+
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(None, _save_chat_transcript_sync)
