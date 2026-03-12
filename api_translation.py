@@ -11,6 +11,8 @@ from typing import Optional
 from datetime import datetime
 import logging
 import asyncio
+
+from convo_backend.api.routes.chat_interviews import router as chat_interviews_router
 from convo_backend.collect.translation.background_translator import get_translation_service
 
 # Set up logging
@@ -20,6 +22,10 @@ logger = logging.getLogger("translation-api")
 # Create FastAPI app
 app = FastAPI(title="Translation API", version="1.0.0")
 
+# Mount chat interview endpoints for the text-based interview runtime.
+app.include_router(chat_interviews_router)
+
+
 class TranslateStudyRequest(BaseModel):
     """Request model for study translation."""
     study_id: str
@@ -27,6 +33,7 @@ class TranslateStudyRequest(BaseModel):
     study_name: Optional[str] = None
     created_at: Optional[datetime] = None
     manual_trigger: bool = False
+
 
 @app.post("/api/translate-study")
 async def translate_study(
@@ -36,31 +43,31 @@ async def translate_study(
     """
     Endpoint to queue a study for background translation.
     Called by database trigger when a new study is created.
-    
+
     Args:
         request: Translation request with study details
         background_tasks: FastAPI background tasks handler
-        
+
     Returns:
         JSON response with status
     """
     try:
         logger.info(f"Received translation request for study {request.study_id}")
-        
+
         # Get the translation service
         service = await get_translation_service()
-        
+
         # Queue the translation job
         await service.queue_translation(
             study_id=request.study_id,
             study_language=request.study_language
         )
-        
+
         # Start the worker if not already running
         if not service._is_running:
             background_tasks.add_task(service.start_worker)
             logger.info("Started background translation worker")
-        
+
         return JSONResponse(
             status_code=200,
             content={
@@ -70,7 +77,7 @@ async def translate_study(
                 "manual_trigger": request.manual_trigger
             }
         )
-        
+
     except Exception as e:
         logger.error(f"Failed to queue translation for study {request.study_id}: {e}")
         # Return success anyway so we don't block study creation
@@ -83,14 +90,15 @@ async def translate_study(
             }
         )
 
+
 @app.get("/api/translation-status/{study_id}")
 async def get_translation_status(study_id: str):
     """
     Get the translation status for a specific study.
-    
+
     Args:
         study_id: UUID of the study
-        
+
     Returns:
         JSON response with translation status
     """
@@ -108,10 +116,12 @@ async def get_translation_status(study_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @app.get("/health")
 async def health_check():
     """Health check endpoint."""
     return {"status": "healthy", "service": "translation-api"}
+
 
 if __name__ == "__main__":
     import uvicorn
