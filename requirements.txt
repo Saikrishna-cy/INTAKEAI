@@ -15,3 +15,12 @@ numpy>=1.24.0,<2.0.0  # Fixed NumPy version conflict with pandas
 uvicorn
 fastapi
 requests
+
+httpx
+pytest-cov
+python-docx
+pdfminer.six
+PyPDF2
+pytest
+pytest-asyncio
+python-multipart
