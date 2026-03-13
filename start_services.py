@@ -22,6 +22,16 @@ load_dotenv('.env.local')
 import uvicorn
 from api_translation import app as translation_app
 
+TRANSLATION_API_BASE_URL = "http://localhost:8001"
+PROXIED_PATH_PREFIXES = (
+    "/chat-interviews",
+    "/api/translation-status",
+)
+PROXIED_EXACT_PATHS = {
+    "/api/translate-study",
+    "/health",
+}
+
 def run_translation_api():
     """Run the translation API server."""
     print("Starting Translation API on port 8001...")
@@ -41,50 +51,69 @@ def run_livekit_agent():
 class TranslationProxyHandler(BaseHTTPRequestHandler):
     """Simple HTTP proxy handler for translation API requests."""
 
-    def do_POST(self):
-        """Handle POST requests and forward to translation API."""
-        if self.path == '/api/translate-study':
-            try:
-                # Read the request body
-                content_length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(content_length)
+    def _should_proxy(self) -> bool:
+        if self.path in PROXIED_EXACT_PATHS:
+            return True
+        return any(self.path.startswith(prefix) for prefix in PROXIED_PATH_PREFIXES)
 
-                # Forward to the translation API on port 8001
-                response = requests.post(
-                    'http://localhost:8001/api/translate-study',
-                    data=body,
-                    headers={'Content-Type': 'application/json'},
-                    timeout=30
-                )
-
-                # Send response back
-                self.send_response(response.status_code)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(response.content)
-
-            except Exception as e:
-                # Send error response
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                error_response = json.dumps({"status": "error", "message": str(e)})
-                self.wfile.write(error_response.encode())
-        else:
-            self.send_response(404)
-            self.end_headers()
-
-    def do_GET(self):
-        """Handle GET requests for health checks."""
-        if self.path == '/api/translation-proxy-health':
+    def _forward_request(self) -> None:
+        if self.path == "/api/translation-proxy-health":
             self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
+            self.send_header("Content-Type", "application/json")
             self.end_headers()
             response = json.dumps({"status": "healthy", "proxy": "active"})
             self.wfile.write(response.encode())
-        else:
+            return
+
+        if not self._should_proxy():
             self.send_response(404)
             self.end_headers()
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length) if content_length > 0 else None
+            upstream_headers = {
+                key: value
+                for key, value in self.headers.items()
+                if key.lower() not in {"host", "content-length"}
+            }
+
+            response = requests.request(
+                method=self.command,
+                url=f"{TRANSLATION_API_BASE_URL}{self.path}",
+                headers=upstream_headers,
+                data=body,
+                timeout=30,
+                allow_redirects=False,
+            )
+
+            self.send_response(response.status_code)
+            for key, value in response.headers.items():
+                if key.lower() in {"content-length", "connection", "transfer-encoding", "server", "date"}:
+                    continue
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(response.content)
+
+        except Exception as e:
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            error_response = json.dumps({"status": "error", "message": str(e)})
+            self.wfile.write(error_response.encode())
+
+    def do_POST(self):
+        """Forward POST requests to the translation/chat API."""
+        self._forward_request()
+
+    def do_GET(self):
+        """Forward GET requests to the translation/chat API."""
+        self._forward_request()
+
+    def do_OPTIONS(self):
+        """Forward CORS preflight requests to the translation/chat API."""
+        self._forward_request()
 
     def log_message(self, format, *args):
         """Suppress default logging."""

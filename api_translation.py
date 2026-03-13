@@ -12,6 +12,7 @@ from typing import Optional
 from datetime import datetime
 import logging
 import asyncio
+import os
 
 from convo_backend.api.routes.chat_interviews import router as chat_interviews_router
 from convo_backend.collect.translation.background_translator import get_translation_service
@@ -23,12 +24,22 @@ logger = logging.getLogger("translation-api")
 # Create FastAPI app
 app = FastAPI(title="Translation API", version="1.0.0")
 
+default_allowed_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://getconvo.ai",
+    "https://www.getconvo.ai",
+]
+configured_allowed_origins = [
+    origin.strip()
+    for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+allowed_origins = list(dict.fromkeys(default_allowed_origins + configured_allowed_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
