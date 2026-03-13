@@ -416,7 +416,18 @@ async def save_chat_transcript_async(
         raise ValueError("transcript_payload must be a dictionary")
 
     normalized_language = (participant_language or "en").strip().lower()
-    normalized_status = (status or "active").strip().lower()
+    requested_status = (status or "active").strip().lower()
+
+    status_map = {
+        "pending": "PENDING",
+        "active": "IN_PROGRESS",
+        "in_progress": "IN_PROGRESS",
+        "completed": "COMPLETED",
+        "closed": "COMPLETED" if is_complete else "CANCELLED",
+        "cancelled": "CANCELLED",
+        "canceled": "CANCELLED",
+    }
+    normalized_status = status_map.get(requested_status, "IN_PROGRESS")
 
     def _save_chat_transcript_sync() -> None:
         supabase_client = _get_supabase_client()
@@ -426,7 +437,7 @@ async def save_chat_transcript_async(
             .table("studies_participant_responses")
             .update({
                 "transcript": transcript_payload,
-                "mode": "chat",
+                "mode": "TEXT_CHAT",
                 "language": normalized_language,
                 "status": normalized_status,
                 "is_complete": is_complete,

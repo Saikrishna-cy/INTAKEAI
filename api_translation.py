@@ -5,6 +5,7 @@ for background translation.
 """
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Optional
@@ -21,6 +22,17 @@ logger = logging.getLogger("translation-api")
 
 # Create FastAPI app
 app = FastAPI(title="Translation API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # Mount chat interview endpoints for the text-based interview runtime.
 app.include_router(chat_interviews_router)
