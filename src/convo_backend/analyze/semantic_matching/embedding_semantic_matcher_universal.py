@@ -113,7 +113,7 @@ class UniversalSemanticQuestionMatcher:
         elif self._is_cross_language:
             # Cross-language with local model
             self.similarity_threshold = float(os.getenv('CROSS_LANG_THRESHOLD', '0.40'))
-            self.gap_delta = float(os.getenv('CROSS_LANG_GAP_DELTA', '0.0'))
+            self.gap_delta = float(os.getenv('CROSS_LANG_GAP_DELTA', '0.05'))
             logger.info(f"Using cross-language thresholds: similarity={self.similarity_threshold:.2f}, gap={self.gap_delta:.2f}")
         
         else:
@@ -188,58 +188,72 @@ class UniversalSemanticQuestionMatcher:
             future = executor.submit(asyncio.run, self.find_question_in_speech_async(agent_speech))
             return future.result()
     
-    async def find_question_in_speech_async(self, agent_speech: str) -> Optional[int]:
+    async def find_question_in_speech_async(
+        self,
+        agent_speech: str,
+        exclude_indices: Optional[set] = None,
+    ) -> Optional[int]:
         """
         Async version of find_question_in_speech.
-        
+
         Args:
             agent_speech: The agent's speech to analyze
-            
+            exclude_indices: Optional set of 1-indexed question numbers to skip
+                             (used for smart-skip — already-answered questions)
+
         Returns:
             Question number (1-indexed) if found, None otherwise
         """
         if not agent_speech or not agent_speech.strip():
             return None
-        
+
         # Initialize if needed
         if not self._initialized:
             await self.initialize()
-        
+
         # Check for explicit question markers
         explicit = self._check_explicit_question_marker(agent_speech)
         if explicit:
-            logger.info(f"Explicit question marker found: Q{explicit}")
-            return explicit
-        
+            if exclude_indices and explicit in exclude_indices:
+                logger.debug(f"Explicit marker Q{explicit} excluded by exclude_indices")
+            else:
+                logger.info(f"Explicit question marker found: Q{explicit}")
+                return explicit
+
         # Get embedding for agent speech
         agent_embedding = await self._get_embedding_async(agent_speech)
         agent_embedding_tensor = torch.tensor(agent_embedding)
-        
+
         # Compute cosine similarities
         similarities = util.pytorch_cos_sim(agent_embedding_tensor, self.question_embeddings)[0]
-        
-        # Find best match
+
+        # Find best match (honouring exclude_indices)
         best_score = float('-inf')
         best_match = None
         adjusted = []
-        
+
         for idx, score in enumerate(similarities, 1):
+            if exclude_indices and idx in exclude_indices:
+                continue
             score_value = score.item()
             bonus = 0.0
-            
+
             # Apply structural bonuses if configured
             if self._apply_structural_bonuses:
                 bonus = self._calculate_structural_bonus(agent_speech, self.question_texts[idx-1])
-            
+
             adjusted_score = score_value + bonus
             adjusted.append((idx, adjusted_score))
-            
+
             logger.debug(f"Q{idx} - Score: {score_value:.3f}, Bonus: {bonus:.3f}, Total: {adjusted_score:.3f}")
-            
+
             if adjusted_score > best_score:
                 best_score = adjusted_score
                 best_match = idx
-        
+
+        if not adjusted:
+            return None
+
         # Gap check
         top_two = sorted(adjusted, key=lambda x: x[1], reverse=True)[:2]
         gap_ok = True
@@ -248,7 +262,7 @@ class UniversalSemanticQuestionMatcher:
             gap_ok = gap >= self.gap_delta
             if not gap_ok:
                 logger.debug(f"Gap check failed: {gap:.3f} < {self.gap_delta:.3f}")
-        
+
         # Check threshold and gap
         if best_score >= self.similarity_threshold and gap_ok:
             logger.info(f"Match found: Q{best_match} (score: {best_score:.3f})")
@@ -259,7 +273,54 @@ class UniversalSemanticQuestionMatcher:
             elif not gap_ok:
                 logger.debug(f"No match. Score {best_score:.3f} passes threshold {self.similarity_threshold:.3f}, but gap check failed")
             return None
-    
+
+    async def detect_answered_questions(
+        self,
+        user_text: str,
+        exclude_indices: Optional[set] = None,
+        threshold: float = 0.55,
+    ) -> set:
+        """Check if user's answer implicitly covers any upcoming questions.
+
+        Returns ALL questions above threshold — no gap check (user answers can
+        cover multiple questions simultaneously).
+
+        Args:
+            user_text: The participant's spoken response
+            exclude_indices: 1-indexed question numbers to skip
+            threshold: Minimum adjusted similarity score
+
+        Returns:
+            Set of 1-indexed question numbers the user already answered
+        """
+        if not user_text or not user_text.strip():
+            return set()
+
+        if not self._initialized:
+            await self.initialize()
+
+        user_embedding = await self._get_embedding_async(user_text)
+        user_embedding_tensor = torch.tensor(user_embedding)
+        similarities = util.pytorch_cos_sim(user_embedding_tensor, self.question_embeddings)[0]
+
+        answered = set()
+        for idx, score in enumerate(similarities, 1):
+            if exclude_indices and idx in exclude_indices:
+                continue
+            score_value = score.item()
+            bonus = (
+                self._calculate_structural_bonus(user_text, self.question_texts[idx - 1])
+                if self._apply_structural_bonuses
+                else 0.0
+            )
+            adjusted_score = score_value + bonus
+            logger.debug(f"[SmartSkip] Q{idx} user-answer score: {adjusted_score:.3f} (threshold {threshold:.3f})")
+            if adjusted_score >= threshold:
+                answered.add(idx)
+                logger.info(f"[SmartSkip] Q{idx} covered by user answer (score: {adjusted_score:.3f})")
+
+        return answered
+
     def _check_explicit_question_marker(self, agent_speech: str) -> Optional[int]:
         """Check for explicit question markers."""
         speech_lower = agent_speech.lower()

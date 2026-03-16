@@ -20,7 +20,7 @@ def fetch_study_and_questions(participant_id):
 
     if not study_id:
         logger.error(f"Study ID not found for participant id {participant_id}")
-        return None, None
+        return None, None, None, None
 
     # Fetch study by id
     study_response = supabase_client.table("studies").select("*").eq("id", study_id).execute()
@@ -28,7 +28,7 @@ def fetch_study_and_questions(participant_id):
 
     if not study:
         logger.error(f"Study with id {study_id} not found")
-        return None, None
+        return None, None, None, None
 
     # Use study's language as fallback if participant language is not set
     if not participant_language:
@@ -42,6 +42,10 @@ def fetch_study_and_questions(participant_id):
     if not questions:
         logger.warning(f"No questions found for study_id {study_id}")
         
-    agent = supabase_client.table('studies_agents').select('*').eq('study_id', study_id).execute().data[0]
+    agent_resp = supabase_client.table('studies_agents').select('*').eq('study_id', study_id).execute()
+    if not agent_resp.data:
+        logger.error(f"No agent configuration found for study_id {study_id}")
+        return None, None, None, None
+    agent = agent_resp.data[0]
 
     return study, questions, agent, participant_language

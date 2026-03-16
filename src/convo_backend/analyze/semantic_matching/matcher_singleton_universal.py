@@ -6,12 +6,16 @@ Provides seamless switching based on configuration with zero breaking changes.
 import os
 import threading
 import asyncio
+import concurrent.futures
 from typing import Optional, List, Dict, Union
 import hashlib
 import json
 import logging
 
 logger = logging.getLogger("matcher-singleton-universal")
+
+# Explicit thread pool — avoids asyncio's default-executor shutdown issue on Python 3.14+
+_MATCHER_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="convo-matcher")
 
 # Configuration
 USE_UNIVERSAL_MATCHER = os.getenv("USE_UNIVERSAL_MATCHER", "false").lower() == "true"
@@ -112,17 +116,17 @@ def get_semantic_matcher_enhanced(
         # Cache the matcher
         _MATCHER_CACHE[cache_key] = matcher
         
-        # Limit cache size
+        # Limit cache size — evict oldest entry and its associated init lock
         if len(_MATCHER_CACHE) > 10:
             oldest_key = next(iter(_MATCHER_CACHE))
             old_matcher = _MATCHER_CACHE[oldest_key]
-            
-            # Clean up universal matcher if needed
+
+            # Clean up universal matcher resources if needed
             if isinstance(old_matcher, UniversalSemanticQuestionMatcher):
-                # Schedule cleanup in background (don't block)
                 asyncio.create_task(_cleanup_universal_matcher(old_matcher))
-            
+
             del _MATCHER_CACHE[oldest_key]
+            _ASYNC_INIT_LOCKS.pop(oldest_key, None)  # Prevent unbounded lock accumulation
             logger.info("Removed oldest matcher from cache")
         
         return matcher
@@ -161,15 +165,17 @@ async def get_semantic_matcher_enhanced_async(
     Async version that ensures universal matcher is initialized before returning.
     Use this in async contexts for optimal performance.
     """
-    # Run the synchronous matcher creation in a thread to avoid blocking the event loop
-    # This is critical for production where the threading lock and model loading can block
-    matcher = await asyncio.to_thread(
-        get_semantic_matcher_enhanced,
-        questions,
-        similarity_threshold,
-        participant_language,
-        study_language,
-        precomputed_embeddings,
+    # Run the synchronous matcher creation in a thread to avoid blocking the event loop.
+    # Use explicit pool to avoid asyncio's default-executor shutdown issue on Python 3.14+.
+    matcher = await asyncio.wrap_future(
+        _MATCHER_THREAD_POOL.submit(
+            get_semantic_matcher_enhanced,
+            questions,
+            similarity_threshold,
+            participant_language,
+            study_language,
+            precomputed_embeddings,
+        )
     )
     
     # If it's a universal matcher, ensure it's initialized

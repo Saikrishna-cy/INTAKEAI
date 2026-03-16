@@ -332,7 +332,9 @@ async def fetch_study_and_questions_with_translations_async(participant_id: str)
             )
 
             for translation in translations_response.data:
-                cached_translations[translation["question_id"]] = translation["translated_question"]
+                translated = translation.get("translated_question")
+                if translated:
+                    cached_translations[translation["question_id"]] = translated
 
             logger.info(
                 f"Found {len(cached_translations)} cached translations for "

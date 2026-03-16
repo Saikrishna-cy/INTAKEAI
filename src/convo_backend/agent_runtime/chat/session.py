@@ -487,6 +487,13 @@ class ChatInterviewSession:
             | self.questions_answered_by_user
             | self.orchestrator.get_questions_to_skip()
         )
+        logger.info(
+            f"[ChatSession] Smart Skip evaluating current_q={self.current_question}, "
+            f"asked={sorted(self.questions_asked)}, "
+            f"user_skipped={sorted(self.questions_answered_by_user)}, "
+            f"branch_skipped={sorted(self.orchestrator.get_questions_to_skip())}, "
+            f"exclude_indices={sorted(exclude_indices)}"
+        )
 
         newly_answered = await detect_preanswered_questions(
             matcher=self.matcher,
@@ -514,6 +521,8 @@ class ChatInterviewSession:
             logger.info(
                 f"[ChatSession] Smart Skip marked questions as already answered: {sorted(newly_answered)}"
             )
+        else:
+            logger.info("[ChatSession] Smart Skip did not mark any additional questions")
 
         # Step 5 — decide follow-up vs transition using deterministic MVP rule
         ask_followup = False
@@ -546,6 +555,10 @@ class ChatInterviewSession:
         next_question_index: Optional[int] = None
         if not ask_followup:
             next_question_index = self.interview_context.get_next_question_index()
+            logger.info(
+                f"[ChatSession] Deterministic progression selected next_question_index="
+                f"{next_question_index} with skipped={sorted(self.questions_answered_by_user)}"
+            )
 
         # Step 8 — completion check
         if not ask_followup and next_question_index is None:
@@ -700,8 +713,10 @@ class ChatInterviewSession:
 
         self.matcher = None
 
-        # Mark closed after final persistence attempt.
-        self.status = "closed"
+        # Preserve completed interviews; only incomplete sessions should be
+        # downgraded to a closed/cancelled terminal state on cleanup.
+        if self.status != "completed":
+            self.status = "closed"
         await self._persist_transcript_snapshot()
 
         logger.info(f"[ChatSession] Closed session_id={self.session_id}")
@@ -780,14 +795,13 @@ class ChatInterviewSession:
 
         try:
             payload = self._build_transcript_payload()
-            is_complete = self.status == "completed"
 
             await save_chat_transcript_async(
                 participant_id=self.participant_id,
                 transcript_payload=payload,
                 participant_language=self.participant_language or "en",
                 status=self.status,
-                is_complete=is_complete,
+                is_complete=False,
             )
         except Exception as exc:
             logger.warning(f"[ChatSession] Failed to persist transcript snapshot: {exc}")

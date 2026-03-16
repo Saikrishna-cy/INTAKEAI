@@ -5,6 +5,8 @@ import logging
 import asyncio
 import json
 import signal
+import threading
+import concurrent.futures
 from dotenv import load_dotenv
 from datetime import datetime
 from livekit import api
@@ -40,6 +42,14 @@ from convo_backend.collect.translation.question_translator import get_translator
 # NOTE: Do not import heavy matchers at module import time to reduce parent process memory.
 from convo_backend.agent_runtime.security.security_utils import validate_participant_id, anonymize_participant_id, sanitize_for_logging
 from convo_backend.storage.caching.embeddings_cache import get_or_create_question_embeddings
+from convo_backend.analyze.engines import (
+    InterviewOrchestrator,
+    InterviewContext,
+    SentimentEngine,
+    BranchingEngine,
+    InterviewMemoryEngine,
+)
+from convo_backend.storage.supabase.sentiment_storage import persist_sentiment_report
 
 from typing import Annotated, Optional
 import asyncio
@@ -51,6 +61,12 @@ logger.setLevel(logging.INFO)
 # --- Lightweight model warmup (non-blocking for event loop) ---
 _warmup_done = False
 _warmup_lock = asyncio.Lock()
+
+# Persistent thread pool that bypasses asyncio's default executor.
+# asyncio.to_thread / run_in_executor(None) can fail on Python 3.14+ when the
+# loop's default executor has been shut down between jobs. Using an explicit pool
+# with asyncio.wrap_future() avoids that code path entirely.
+_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="convo-worker")
 
 async def warmup_models() -> None:
     """Preload heavy ML models once per process without blocking the event loop.
@@ -77,8 +93,9 @@ async def warmup_models() -> None:
                     logger.info("Successfully preloaded enhanced semantic matcher model")
             except Exception as e:
                 logger.warning(f"Warmup preload skipped/non-fatal: {e}")
-        # Run model load off the event loop
-        await asyncio.to_thread(_preload_sync)
+        # Run model load off the event loop (use explicit pool to avoid default-executor
+        # shutdown issues on Python 3.14+ in subprocess job contexts)
+        await asyncio.wrap_future(_THREAD_POOL.submit(_preload_sync))
         _warmup_done = True
 
 
@@ -318,6 +335,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         logger.info(f"Questions loaded: count={len(questions)}")
     except Exception:
         logger.info("Study and questions loaded")
+
+    # Map question_index (1-indexed) → studies_questions UUID for sentiment persistence
+    question_id_map = {
+        (i + 1): q.get('id')
+        for i, q in enumerate(questions)
+        if isinstance(q, dict) and q.get('id')
+    }
     
     # Cleanup tracking variables
     cleanup_done = False
@@ -339,6 +363,15 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     
     # Create the interview prompt
     prompt = create_interview_guide(study, questions, agent, participant_language)
+    base_prompt = prompt          # stored for memory engine mid-interview instruction updates
+    _memory_ctx_string = ""       # latest context block from InterviewMemoryEngine
+    _branch_ctx_string = ""       # accumulated instruction block from BranchingEngine rules
+    _skip_ctx_string = ""         # accumulated "do not re-ask" notices from Smart Skip
+    _MAX_BRANCH_CTX_CHARS = 2000  # cap to avoid token-limit overflow
+    _MAX_SKIP_CTX_CHARS = 1500    # cap for smart-skip instruction block
+    # Locks for shared mutable state
+    _skip_ctx_lock = asyncio.Lock()       # guards _skip_ctx_string reads/writes
+    _transition_lock = asyncio.Lock()     # prevents double-completion in _handle_question_transition
 
     realtime_model = openai.realtime.RealtimeModel(
         turn_detection=openai.realtime.ServerVadOptions(
@@ -361,16 +394,104 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     except Exception:
         participant_lang = 'en'
         study_lang = 'en'
-    
+
+    # ── Modular Engine Integration ─────────────────────────────────────────────
+    orchestrator = InterviewOrchestrator()
+    orchestrator.register_engine(SentimentEngine())
+    orchestrator.register_engine(BranchingEngine())
+    _memory_engine = InterviewMemoryEngine()
+    orchestrator.register_engine(_memory_engine)
+
+    async def _push_llm_instructions() -> None:
+        """Rebuild and push LLM session instructions: base + memory + branch + skip."""
+        async with _skip_ctx_lock:
+            combined = base_prompt + _memory_ctx_string + _branch_ctx_string + _skip_ctx_string
+        try:
+            if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
+                session = realtime_model.sessions[0]
+                if hasattr(session, 'session_update'):
+                    await session.session_update(instructions=combined)
+                elif hasattr(session, 'session') and hasattr(session.session, 'update'):
+                    await session.session.update(instructions=combined)
+                elif hasattr(session, '_session') and hasattr(session._session, 'update'):
+                    await session._session.update(instructions=combined)
+                else:
+                    logger.warning(
+                        "[Instructions] No session.update method found — "
+                        "mid-interview instruction updates unavailable for this SDK version"
+                    )
+        except Exception as _e:
+            logger.debug(f"[Instructions] Session update skipped: {_e}")
+
+    async def _on_memory_update(context_string: str) -> None:
+        """Push updated interview memory into the LLM's live session instructions."""
+        nonlocal _memory_ctx_string
+        async with _skip_ctx_lock:
+            _memory_ctx_string = context_string
+        await _push_llm_instructions()
+
+    _memory_engine.set_context_update_callback(_on_memory_update)
+
+    interview_context = InterviewContext(
+        study_id=str(study.get('id', '')),
+        study_language=study_lang,
+        participant_language=participant_lang,
+        participant_id=participant_id,
+        questions=questions,
+        total_questions=len(questions),
+    )
+
+    async def _send_engine_event(event: dict) -> None:
+        await tracker.send_tracking_event(event)
+
+    orchestrator.set_data_channel_callback(_send_engine_event)
+
+    _branching_engine = orchestrator.get_engine("branching")
+    if _branching_engine and hasattr(_branching_engine, 'set_prompt_update_callback'):
+        async def _on_branch_update(instruction_update: str) -> None:
+            """Append branch rule instructions into the LLM's live session instructions."""
+            nonlocal _branch_ctx_string
+            async with _skip_ctx_lock:
+                _branch_ctx_string += instruction_update
+                if len(_branch_ctx_string) > _MAX_BRANCH_CTX_CHARS:
+                    blocks = _branch_ctx_string.split("\n\n---")
+                    while len("\n\n---".join(blocks)) > _MAX_BRANCH_CTX_CHARS:
+                        if len(blocks) <= 1:
+                            _branch_ctx_string = blocks[0][:_MAX_BRANCH_CTX_CHARS]
+                            break
+                        blocks.pop(0)
+                    else:
+                        _branch_ctx_string = "\n\n---".join(blocks)
+            await _push_llm_instructions()
+            # Register any new dynamic questions with the matcher
+            if matcher is not None:
+                for dq in orchestrator.get_dynamic_questions():
+                    dq_idx = dq.get("_dynamic_index")
+                    dq_text = dq.get("question", "").strip()
+                    if dq_idx and dq_text and hasattr(matcher, 'add_dynamic_question'):
+                        try:
+                            result = matcher.add_dynamic_question(dq_text, dq_idx)
+                            if asyncio.iscoroutine(result):
+                                await result
+                        except Exception as _dq_exc:
+                            logger.warning(f"[Branching] Failed to register dynamic Q{dq_idx}: {_dq_exc}")
+        _branching_engine.set_prompt_update_callback(_on_branch_update)
+        logger.info("[Branching] Prompt-update callback wired to LLM session")
+
+    # Initialize engines in background — does NOT block agent startup
+    engine_init_task = asyncio.create_task(orchestrator.initialize(interview_context))
+    background_tasks.append(engine_init_task)
+    logger.info("[Engines] Orchestrator initialized: SentimentEngine + BranchingEngine + InterviewMemoryEngine")
+    # ──────────────────────────────────────────────────────────────────────────
+
     # Initialize matcher_future as None - will be set by background task
     matcher_future = None
     matcher = None  # Will hold the actual matcher once ready
-    matcher_init_error = None  # Track initialization errors
-    
+
     # Create async task for matcher initialization that runs in background
     async def initialize_matcher_async():
         """Initialize the semantic matcher in the background after agent starts."""
-        nonlocal matcher, matcher_init_error
+        nonlocal matcher
         try:
             logger.info("[MatcherInit] Starting background matcher initialization")
             start_time = time.time()
@@ -519,7 +640,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             
         except Exception as e:
             logger.error(f"[MatcherInit] Failed to initialize matcher: {e}", exc_info=True)
-            matcher_init_error = e
             raise
     
     # Track state for question monitoring
@@ -527,17 +647,53 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     questions_asked = set()
     questions_completed = set()
     last_agent_speech = ""
+    questions_answered_by_user = set()  # Smart Skip — questions the user pre-answered
+    last_user_speech = ""               # deduplication guard for user speech events
     # Track per-expected-index acceptance smoothing for non-English
     expected_max_scores = {}
     expected_attempts = {}
-    
+
+    async def _handle_question_transition(prev_q: int, new_q: int) -> None:
+        """
+        Called when agent transitions from prev_q to new_q.
+        Marks prev_q completed, finalizes its memory summary.
+        Guards against double-completion with _transition_lock.
+        """
+        async with _transition_lock:
+            if not prev_q or prev_q == new_q or prev_q in questions_completed:
+                return
+            if prev_q not in questions_asked:
+                logger.warning(f"[QuestionTracker] Skipping completion for Q{prev_q} - was never started")
+                return
+
+            logger.info(f"[QuestionTracker] Question {prev_q} completed (transition to Q{new_q})")
+            asyncio.create_task(tracker.mark_question_completed(prev_q))
+            questions_completed.add(prev_q)
+            if interview_context:
+                async with interview_context._lock:
+                    interview_context.questions_completed.add(prev_q)
+
+        _mem = orchestrator.get_engine("memory")
+        if _mem is not None and interview_context:
+            _prev_q_text = (
+                questions[prev_q - 1].get('question', '')
+                if prev_q <= len(questions) else ''
+            )
+            _t = asyncio.create_task(
+                _mem.finalize_question_summary(prev_q, _prev_q_text, interview_context)
+            )
+            _t.add_done_callback(lambda t: (
+                logger.warning(f"[Memory] finalize_question_summary failed: {t.exception()}")
+                if not t.cancelled() and t.exception() else None
+            ))
+
     # Handler for when agent speaks
     def on_agent_speech_committed(msg):
         """Handle agent speech events for question tracking with non-blocking compute"""
         nonlocal current_question, questions_asked, questions_completed, last_agent_speech
-        
+
         logger.info(f"[QuestionTracker] Speech event received - cleanup_started={cleanup_started}")
-        
+
         # Don't process if cleanup has started
         if cleanup_started:
             logger.info("[QuestionTracker] Ignoring speech - cleanup in progress")
@@ -545,7 +701,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
         agent_text = msg.content if hasattr(msg, 'content') else str(msg)
         logger.info(f"[QuestionTracker] Extracted text length: {len(agent_text)}")
-        
+
         # Sanitize for logging to prevent PII exposure
         logger.info(f"[QuestionTracker] Agent speech: {sanitize_for_logging(agent_text, 80)}")
 
@@ -553,40 +709,53 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             logger.info("[QuestionTracker] Skipping duplicate speech")
             return
         last_agent_speech = agent_text
-        
+
         logger.info(f"[QuestionTracker] Processing speech for question detection")
 
         async def _process_agent_speech():
             nonlocal current_question, questions_asked, questions_completed, matcher
             logger.info("[QuestionTracker] Starting async speech processing")
-            
+
             try:
-                # Wait for matcher to be ready with timeout
+                # Shield-based matcher_future check: handles already-failed futures without
+                # misleadingly reporting them as timeout.
                 matcher_ready = False
                 if matcher_future is not None:
-                    try:
-                        # Wait up to 5 seconds for matcher to be ready
-                        logger.info("[QuestionTracker] Waiting for matcher initialization...")
-                        await asyncio.wait_for(matcher_future, timeout=5.0)
-                        matcher_ready = (matcher is not None)
-                        if matcher_ready:
-                            logger.info("[QuestionTracker] Matcher is ready")
-                    except asyncio.TimeoutError:
-                        logger.warning("[QuestionTracker] Matcher initialization timeout - using fallback")
-                    except Exception as e:
-                        logger.error(f"[QuestionTracker] Matcher initialization failed: {e}")
+                    if matcher_future.done():
+                        exc = matcher_future.exception() if not matcher_future.cancelled() else None
+                        if exc:
+                            logger.warning(
+                                f"[QuestionTracker] Matcher previously failed ({type(exc).__name__}: {exc}) "
+                                f"— using fallback keyword detection"
+                            )
+                        else:
+                            matcher_ready = (matcher is not None)
+                            if matcher_ready:
+                                logger.info("[QuestionTracker] Matcher already ready")
+                    else:
+                        try:
+                            logger.info("[QuestionTracker] Waiting for matcher initialization...")
+                            # shield prevents cancelling the init task when wait_for times out
+                            await asyncio.wait_for(asyncio.shield(matcher_future), timeout=5.0)
+                            matcher_ready = (matcher is not None)
+                            if matcher_ready:
+                                logger.info("[QuestionTracker] Matcher is ready")
+                        except asyncio.TimeoutError:
+                            logger.warning("[QuestionTracker] Matcher initialization timeout — using fallback")
+                        except Exception as e:
+                            logger.warning(
+                                f"[QuestionTracker] Matcher initialization failed ({type(e).__name__}: {e}) "
+                                f"— using fallback"
+                            )
                 else:
-                    # Matcher hasn't even started initializing yet
-                    logger.info("[QuestionTracker] Matcher not yet initialized - using fallback")
-                
+                    logger.info("[QuestionTracker] Matcher not yet initialized — using fallback")
+
                 # If matcher not ready, use fallback behavior
                 if not matcher_ready:
                     logger.info("[QuestionTracker] Using fallback question detection")
-                    # Simple keyword-based fallback for critical questions
                     detected_question = None
                     agent_lower = agent_text.lower()
-                    
-                    # Check for common question patterns
+
                     question_keywords = [
                         ("question 1", 1), ("first question", 1),
                         ("question 2", 2), ("second question", 2),
@@ -595,30 +764,25 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         ("question 5", 5), ("fifth question", 5),
                         ("final question", len(questions)), ("last question", len(questions))
                     ]
-                    
+
                     for keyword, q_num in question_keywords:
                         if keyword in agent_lower and q_num <= len(questions):
                             detected_question = q_num
                             logger.info(f"[QuestionTracker] Fallback detected question {q_num} via keyword '{keyword}'")
                             break
-                    
-                    # Process detected question from fallback
+
                     if detected_question:
                         if detected_question not in questions_asked:
                             logger.info(f"[QuestionTracker] Question {detected_question} started (fallback)")
                             asyncio.create_task(tracker.mark_question_started(detected_question))
                             questions_asked.add(detected_question)
-                            
-                            # Mark previous question as complete if transitioning
-                            if current_question and current_question != detected_question and current_question not in questions_completed:
-                                if current_question in questions_asked:
-                                    logger.info(f"[QuestionTracker] Question {current_question} completed (transition)")
-                                    asyncio.create_task(tracker.mark_question_completed(current_question))
-                                    questions_completed.add(current_question)
-                            
+                            if interview_context:
+                                async with interview_context._lock:
+                                    interview_context.questions_asked.add(detected_question)
+                            await _handle_question_transition(current_question, detected_question)
                             current_question = detected_question
                     return  # Exit early for fallback
-                
+
                 # Matcher is ready - use normal processing
                 from os import getenv
                 try:
@@ -631,30 +795,63 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     th_non_en = 0.56
                 is_english = (participant_lang or 'en').lower().startswith('en')
                 lang_threshold = th_en if is_english else th_non_en
-                
+
                 logger.info(f"[QuestionTracker] Language: {participant_lang}, Threshold: {lang_threshold}")
 
-                # Compute expected question index
                 expected_idx = 1 if current_question is None else current_question + 1
-                
                 logger.info(f"[QuestionTracker] Checking for question match (expected_idx={expected_idx})")
 
-                # Use the standard matcher method that works with both old and new implementations
+                # Combine three exclusion sources:
+                #   already_asked   — questions the agent already presented
+                #   smart_skip      — questions the user voluntarily answered early
+                #   branch_skipped  — questions the BranchingEngine decided to skip
+                already_asked_indices = questions_asked.copy()
+                smart_skip_indices = questions_answered_by_user.copy()
+                branch_skipped = orchestrator.get_questions_to_skip()
+                all_excluded = already_asked_indices | smart_skip_indices | branch_skipped
+                logger.info(
+                    f"[QuestionTracker] Excluding {len(already_asked_indices)} asked + "
+                    f"{len(smart_skip_indices)} smart-skipped + "
+                    f"{len(branch_skipped)} branch-skipped = {len(all_excluded)} total"
+                )
+                if smart_skip_indices:
+                    logger.info(f"[SmartSkip] User pre-answered: {sorted(smart_skip_indices)}")
+
                 try:
-                    # Check if matcher has async method (universal) or sync method (enhanced)
                     if hasattr(matcher, 'find_question_in_speech_async'):
                         logger.info("[QuestionTracker] Using async matcher method")
-                        detected_question = await matcher.find_question_in_speech_async(agent_text)
+                        detected_question = await matcher.find_question_in_speech_async(
+                            agent_text,
+                            exclude_indices=all_excluded,
+                        )
                     else:
                         logger.info("[QuestionTracker] Using sync matcher method via thread")
-                        detected_question = await asyncio.to_thread(
-                            matcher.find_question_in_speech, agent_text
+                        detected_question = await asyncio.wrap_future(
+                            _THREAD_POOL.submit(matcher.find_question_in_speech, agent_text, all_excluded)
                         )
                 except Exception as e:
                     logger.warning(f"[QuestionTracker] Error detecting question: {e}")
                     detected_question = None
-                
+
                 logger.info(f"[QuestionTracker] Detection result: {detected_question}")
+
+                # Recovery: if detection failed because the agent asked a smart-skipped
+                # question anyway (e.g., interrupt arrived too late), re-run the matcher
+                # without smart-skip exclusions so state advances to the correct question.
+                if detected_question is None and questions_answered_by_user:
+                    try:
+                        recovery_excluded = questions_asked.copy()
+                        recovery_q = await matcher.find_question_in_speech_async(
+                            agent_text, exclude_indices=recovery_excluded
+                        )
+                        if recovery_q and recovery_q in questions_answered_by_user:
+                            logger.warning(
+                                f"[SmartSkip] Agent asked smart-skipped Q{recovery_q} "
+                                f"— recovering state tracking"
+                            )
+                            detected_question = recovery_q
+                    except Exception:
+                        pass
 
                 # Let the loop breathe between heavy steps
                 await asyncio.sleep(0)
@@ -664,7 +861,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 if not detected_question and matcher:
                     try:
                         if hasattr(matcher, 'is_follow_up_question'):
-                            is_follow_up = await asyncio.to_thread(matcher.is_follow_up_question, agent_text)
+                            is_follow_up = await asyncio.wrap_future(
+                                _THREAD_POOL.submit(matcher.is_follow_up_question, agent_text)
+                            )
                     except Exception:
                         is_follow_up = False
 
@@ -681,28 +880,23 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         logger.info(f"[QuestionTracker] Question {detected_question} started (semantic match)")
                         asyncio.create_task(tracker.mark_question_started(detected_question))
                         questions_asked.add(detected_question)
-
-                        # Mark previous question as complete if transitioning
-                        if current_question and current_question != detected_question and current_question not in questions_completed:
-                            # Only mark complete if it was actually asked
-                            if current_question in questions_asked:
-                                logger.info(f"[QuestionTracker] Question {current_question} completed (transition)")
-                                asyncio.create_task(tracker.mark_question_completed(current_question))
-                                questions_completed.add(current_question)
-                            else:
-                                logger.warning(f"[QuestionTracker] Skipping completion for Q{current_question} - was never asked")
-
+                        if interview_context:
+                            async with interview_context._lock:
+                                interview_context.questions_asked.add(detected_question)
+                        await _handle_question_transition(current_question, detected_question)
                         current_question = detected_question
 
                 elif is_follow_up and current_question:
                     logger.debug(f"[QuestionTracker] Follow-up for question {current_question}")
-                    
+
             except Exception as e:
                 logger.error(f"[QuestionTracker] Error in speech processing: {e}", exc_info=True)
 
         # Schedule heavy processing in the background to avoid event loop blocking
         logger.info("[QuestionTracker] Creating async task for speech processing")
         try:
+            # Prune completed tasks to prevent unbounded memory growth
+            background_tasks[:] = [t for t in background_tasks if not t.done()]
             task = asyncio.create_task(_process_agent_speech())
             background_tasks.append(task)
             logger.info(f"[QuestionTracker] Task created and added to background_tasks (total: {len(background_tasks)})")
@@ -716,7 +910,222 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         if cleanup_started:
             return
         logger.debug("[QuestionTracker] Agent speech interrupted")
-    
+
+    # Handler for participant speech.
+    # Two background tasks run in parallel every time the user finishes speaking:
+    #   1. Engine pipeline  — SentimentEngine scores the utterance, BranchingEngine
+    #      evaluates rules and may skip / insert questions for the next turn.
+    #   2. Smart Skip       — checks whether the user's response already covered a
+    #      future question, so the agent can skip it gracefully.
+    def on_user_speech_committed(msg):
+        """Handle participant speech: run engines + Smart Skip detection."""
+        nonlocal questions_answered_by_user, last_user_speech
+
+        if cleanup_started:
+            return
+
+        user_text = msg.content if hasattr(msg, 'content') else str(msg)
+
+        # Ignore noise — very short utterances are rarely real answers
+        if not user_text or len(user_text.strip()) < 20:
+            return
+        if user_text == last_user_speech:
+            return
+        last_user_speech = user_text
+
+        # Snapshot shared state NOW (synchronously, before any async awaits).
+        # The agent may advance to the next question while the skip-detection
+        # task waits for matcher initialisation (up to 3 s). If we read
+        # current_question or questions_asked inside the task after those
+        # awaits, Q2 may already be in questions_asked and current_question,
+        # which causes: (a) Q2 being excluded from detection, and (b) Q2 being
+        # silently discarded by newly_answered.discard(current_question).
+        _current_q_snapshot: int | None = current_question
+        _exclude_snapshot: set = (
+            questions_asked | questions_answered_by_user | orchestrator.get_questions_to_skip()
+        )
+
+        logger.info(f"[UserSpeech] Processing participant response ({len(user_text)} chars)")
+
+        # ── Task 1: Sentiment + Branching engines ──────────────────────────────
+        async def _run_engines_on_user_speech():
+            """Pass the utterance to all registered engines in order."""
+            try:
+                if interview_context and current_question is not None:
+                    async with interview_context._lock:
+                        interview_context.current_question_index = current_question
+                engine_results = await orchestrator.on_user_speech(user_text)
+                for r in engine_results:
+                    if r.success and not r.data.get("skipped"):
+                        logger.info(f"[Engines] {r.engine_name}: {r.data}")
+            except Exception as e:
+                logger.warning(f"[Engines] Error processing user speech: {e}")
+
+        # engine_task is captured by the _detect_answered_questions closure below.
+        # Initialise to None so the closure sees a defined variable even if task
+        # creation fails in the except branch.
+        engine_task = None
+        try:
+            background_tasks[:] = [t for t in background_tasks if not t.done()]
+            engine_task = asyncio.create_task(_run_engines_on_user_speech())
+            background_tasks.append(engine_task)
+        except Exception as e:
+            logger.error(f"[Engines] Failed to create engine task: {e}")
+
+        # ── Task 2: Smart Skip — detect pre-answered future questions ──────────
+        async def _detect_answered_questions():
+            """Check if user's response implicitly answers any upcoming questions."""
+            nonlocal questions_answered_by_user, matcher, _skip_ctx_string
+            try:
+                # Shield-based matcher_future check
+                if matcher_future is not None:
+                    if matcher_future.done():
+                        if matcher_future.cancelled() or matcher_future.exception():
+                            logger.debug("[SmartSkip] Matcher previously failed — skipping")
+                            return
+                    else:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(matcher_future), timeout=3.0)
+                        except (asyncio.TimeoutError, Exception):
+                            logger.debug("[SmartSkip] Matcher not ready — skipping detection")
+                            return
+
+                if matcher is None:
+                    return
+
+                # Wait for the engine task (sentiment + branching) to complete so
+                # that any branch-skip decisions made on THIS utterance are visible
+                # before we compute the exclusion set.
+                if engine_task is not None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
+                    except (asyncio.TimeoutError, Exception):
+                        logger.debug("[SmartSkip] Engine task wait timed out — proceeding with snapshot")
+
+                # Start from the snapshot then add any branch-skips the engine task may have just written.
+                exclude_from_detection = _exclude_snapshot | orchestrator.get_questions_to_skip()
+
+                if hasattr(matcher, 'detect_answered_questions'):
+                    from os import getenv
+                    try:
+                        smart_skip_threshold = float(getenv('SMART_SKIP_THRESHOLD', '0.55'))
+                    except Exception:
+                        smart_skip_threshold = 0.55
+
+                    newly_answered = await matcher.detect_answered_questions(
+                        user_text,
+                        exclude_indices=exclude_from_detection,
+                        threshold=smart_skip_threshold,
+                    )
+
+                    if newly_answered:
+                        newly_answered = set(newly_answered)
+                        # Discard the question that was active when the user spoke (snapshot),
+                        # NOT current_question which may have advanced.
+                        newly_answered.discard(_current_q_snapshot)
+
+                        if newly_answered:
+                            questions_answered_by_user.update(newly_answered)
+                            logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
+                            logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
+
+                            # Sync to shared context so engines and orchestrator can see them
+                            if interview_context:
+                                async with interview_context._lock:
+                                    interview_context.questions_skipped_by_user.update(newly_answered)
+
+                            # Inject a synthetic assistant turn into the conversation history
+                            # for each skipped question. This creates an explicit "already covered"
+                            # record that the LLM cannot ignore regardless of session instructions.
+                            for q_idx in sorted(newly_answered):
+                                q_text = (
+                                    questions[q_idx - 1].get('question', f'Question {q_idx}')
+                                    if q_idx <= len(questions) else f'Question {q_idx}'
+                                )
+                                ack = (
+                                    f"The participant already addressed question {q_idx} "
+                                    f'("{q_text[:60]}") in their previous response. '
+                                    f"I have noted this and will not ask it again."
+                                )
+                                try:
+                                    if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
+                                        realtime_model.sessions[0].conversation.item.create(
+                                            llm.ChatMessage(role="assistant", content=ack)
+                                        )
+                                        logger.info(
+                                            f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
+                                            f"— backtracking prevention active"
+                                        )
+                                except Exception as _inj_exc:
+                                    logger.debug(
+                                        f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
+                                    )
+
+                            # Interrupt the in-progress agent response so the LLM regenerates
+                            # with the synthetic item visible in context. Without this, the LLM
+                            # has already started generating (~1s after user speech) and the
+                            # item.create() above only affects the next turn.
+                            if multimodal_agent is not None and not cleanup_started:
+                                try:
+                                    multimodal_agent.interrupt()
+                                    await asyncio.sleep(0.05)
+                                    multimodal_agent.generate_reply(on_duplicate="cancel_existing")
+                                    logger.info(
+                                        "[SmartSkip] Interrupted agent response "
+                                        "— retriggering with updated context"
+                                    )
+                                except Exception as _intr_exc:
+                                    logger.debug(
+                                        f"[SmartSkip] Interrupt/retrigger failed: {_intr_exc}"
+                                    )
+
+                            # Also update session instructions (belt-and-suspenders)
+                            skip_lines = [
+                                "\n\n---",
+                                "## Smart Skip — Already Answered by Participant",
+                                "The participant already addressed the following question(s) in an earlier response.",
+                                "Do NOT ask these questions again — they have been covered:",
+                            ]
+                            for q_idx in sorted(newly_answered):
+                                q_text = (
+                                    questions[q_idx - 1].get('question', f'Question {q_idx}')
+                                    if q_idx <= len(questions) else f'Question {q_idx}'
+                                )
+                                skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
+                            skip_lines.append("---")
+                            new_skip_block = "\n".join(skip_lines)
+                            async with _skip_ctx_lock:
+                                _skip_ctx_string += new_skip_block
+                                if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
+                                    skip_blocks = _skip_ctx_string.split("\n\n---")
+                                    while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
+                                        if len(skip_blocks) <= 1:
+                                            _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
+                                            break
+                                        skip_blocks.pop(0)
+                                    else:
+                                        _skip_ctx_string = "\n\n---".join(skip_blocks)
+
+                            await _push_llm_instructions()
+
+                            await tracker.send_tracking_event({
+                                "type": "smart_skip_detected",
+                                "participantId": tracker.anonymous_id,
+                                "questionsAnswered": sorted(newly_answered),
+                                "totalSkipped": len(questions_answered_by_user),
+                                "timestamp": datetime.now().isoformat(),
+                            })
+
+            except Exception as e:
+                logger.warning(f"[SmartSkip] Error detecting answered questions: {e}")
+
+        try:
+            background_tasks[:] = [t for t in background_tasks if not t.done()]
+            skip_task = asyncio.create_task(_detect_answered_questions())
+            background_tasks.append(skip_task)
+        except Exception as e:
+            logger.error(f"[SmartSkip] Failed to create detection task: {e}")
+
     # Setup signal handlers for graceful shutdown
     def handle_shutdown_signal(signum, frame):
         """Handle SIGTERM and SIGINT for graceful shutdown"""
@@ -737,9 +1146,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 logger.info("[Cleanup] Already cleaned up, skipping")
                 return
             
-            logger.info("[Cleanup] Starting comprehensive cleanup sequence")
-            cleanup_started = True  # Mark that cleanup has started
+            cleanup_started = True  # Stop accepting events immediately
             cleanup_done = True
+            logger.info("[Cleanup] Starting comprehensive cleanup sequence")
             
             try:
                 # Step 1: Cancel all background tasks
@@ -756,13 +1165,66 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         )
                     except asyncio.TimeoutError:
                         logger.warning("[Cleanup] Background tasks cleanup timeout")
-                
+
+                # Step 1.4: Finalize the last question's memory summary.
+                # The last question has no successor so its transition is never detected
+                # by on_agent_speech_committed. Without this, the final answer is silently
+                # excluded from the interview memory report.
+                try:
+                    if current_question and current_question not in questions_completed:
+                        _mem = orchestrator.get_engine("memory")
+                        if _mem is not None and interview_context:
+                            _last_q_text = (
+                                questions[current_question - 1].get('question', '')
+                                if current_question <= len(questions) else ''
+                            )
+                            logger.info(
+                                f"[Cleanup] Finalizing summary for last question Q{current_question}"
+                            )
+                            await asyncio.wait_for(
+                                _mem.finalize_question_summary(
+                                    current_question, _last_q_text, interview_context
+                                ),
+                                timeout=5.0,
+                            )
+                except Exception as e:
+                    logger.warning(f"[Cleanup] Error finalizing last question summary: {e}")
+
+                # Step 1.45: Persist sentiment report to DB (must run BEFORE engine shutdown
+                # so the engines are still alive and can produce the report).
+                try:
+                    sentiment_report = orchestrator.get_sentiment_report()
+                    if sentiment_report and sentiment_report.get("total_utterances_analyzed", 0) > 0:
+                        from supabase import create_async_client
+                        _sb = await create_async_client(
+                            os.environ["SUPABASE_URL"],
+                            os.environ["SUPABASE_SERVICE_ROLE_KEY"],
+                        )
+                        await persist_sentiment_report(
+                            supabase=_sb,
+                            participant_response_id=participant_id,
+                            study_id=str(study.get('id', '')),
+                            report=sentiment_report,
+                        )
+                        logger.info("[Cleanup] Sentiment report persisted to DB")
+                except Exception as e:
+                    logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
+
+                # Step 1.5: Shut down modular engines gracefully before stopping the agent.
+                # Engines flush final sentiment aggregates and release any open API connections.
+                try:
+                    logger.info("[Cleanup] Shutting down analysis engines")
+                    await orchestrator.shutdown()
+                except Exception as e:
+                    logger.warning(f"[Cleanup] Engine shutdown error: {e}")
+
                 # Step 2: Remove event handlers
                 if multimodal_agent:
                     try:
                         logger.info("[Cleanup] Removing agent event handlers")
                         multimodal_agent.off("agent_speech_committed", on_agent_speech_committed)
                         multimodal_agent.off("agent_speech_interrupted", on_agent_speech_interrupted)
+                        multimodal_agent.off("user_speech_committed", on_user_speech_committed)
                     except Exception as e:
                         logger.warning(f"[Cleanup] Error removing event handlers: {e}")
                 
@@ -892,10 +1354,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     # Register shutdown callback with context
     ctx.add_shutdown_callback(cleanup_agent_and_connections)
     
-    # Register signal handlers AFTER all variables and functions are defined
-    # This ensures cleanup_agent_and_connections is available when signals arrive
-    signal.signal(signal.SIGTERM, handle_shutdown_signal)
-    signal.signal(signal.SIGINT, handle_shutdown_signal)
+    # Register signal handlers only when running in the main thread.
+    # In subprocess-based job executors (LiveKit default), signal.signal()
+    # raises ValueError if called from a non-main thread.
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, handle_shutdown_signal)
+        signal.signal(signal.SIGINT, handle_shutdown_signal)
     
     # Handle participant disconnection
     @ctx.room.on("participant_disconnected")
@@ -912,25 +1376,29 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         logger.info("[Cleanup] Room disconnected, triggering cleanup")
         asyncio.create_task(cleanup_agent_and_connections())
     
-    # Register event handlers
+    # Start matcher BEFORE registering event handlers so handlers always see a valid
+    # (possibly pending) future. If handlers are registered first, an early speech event
+    # that arrives before matcher_future is assigned would see matcher_future=None
+    # and silently skip Smart Skip for that utterance.
+    logger.info("[QuestionTracker] Starting background matcher initialization")
+    matcher_future = asyncio.create_task(initialize_matcher_async())
+    background_tasks.append(matcher_future)
+
+    # Register ALL handlers AFTER matcher_future is assigned
     logger.info("[QuestionTracker] Registering speech event handlers")
     multimodal_agent.on("agent_speech_committed", on_agent_speech_committed)
     multimodal_agent.on("agent_speech_interrupted", on_agent_speech_interrupted)
+    multimodal_agent.on("user_speech_committed", on_user_speech_committed)
     logger.info(f"[QuestionTracker] Handlers registered for multimodal_agent: {type(multimodal_agent).__name__}")
-    
+
     # Start the agent IMMEDIATELY to avoid timeout
-    logger.info("[QuestionTracker] Starting multimodal agent (before matcher init)")
+    logger.info("[QuestionTracker] Starting multimodal agent")
     agent_start_time = time.time()
     multimodal_agent.start(ctx.room, participant)
     logger.info(f"[QuestionTracker] Agent started in {time.time() - agent_start_time:.2f} seconds")
     
-    # NOW start the matcher initialization in the background AFTER agent has started
-    logger.info("[QuestionTracker] Starting background matcher initialization")
-    matcher_future = asyncio.create_task(initialize_matcher_async())
-    background_tasks.append(matcher_future)
-    
     # Override the agent's response method to check cleanup status
-    original_session = realtime_model.sessions[0] if hasattr(realtime_model, 'sessions') and realtime_model.sessions else None
+    original_session = realtime_model.sessions[0] if len(getattr(realtime_model, 'sessions', [])) > 0 else None
     if original_session and hasattr(original_session, 'response'):
         original_response_create = original_session.response.create
         def _safe_response_create(*args, **kwargs):
@@ -942,12 +1410,15 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
     # Attach retry handler to OpenAI realtime logger to recover from transient response failures
     try:
-        session = realtime_model.sessions[0]
+        session = realtime_model.sessions[0] if len(getattr(realtime_model, 'sessions', [])) > 0 else None
+        if session is None:
+            raise RuntimeError("No realtime sessions available for retry handler")
         class _OpenAIResponseRetryHandler(logging.Handler):
-            def __init__(self, session, loop):
+            def __init__(self, session, loop, is_cleanup):
                 super().__init__()
                 self.session = session
                 self.loop = loop
+                self.is_cleanup = is_cleanup  # callable → bool
                 self.last_attempt = 0.0
                 self.attempts = 0
                 from os import getenv
@@ -965,6 +1436,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     self.delay_sec = 1.5
 
             def emit(self, record):
+                # Skip retry scheduling if cleanup is already underway
+                if self.is_cleanup():
+                    return
                 msg = self.format(record)
                 if 'response generation failed' in msg.lower():
                     now = time.time()
@@ -979,6 +1453,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     async def _retry_once():
                         try:
                             await asyncio.sleep(self.delay_sec)
+                            # Re-check after sleep — cleanup may have started during the wait
+                            if self.is_cleanup():
+                                logger.debug("[Retry] Cleanup started during retry wait — aborting retry")
+                                return
                             self.session.response.create()
                             logger.info("[Retry] Issued session.response.create() after failure")
                         except Exception as e:
@@ -988,7 +1466,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     except Exception as e:
                         logger.error(f"[Retry] Failed to schedule retry task: {e}")
 
-        retry_handler = _OpenAIResponseRetryHandler(session=session, loop=asyncio.get_event_loop())
+        retry_handler = _OpenAIResponseRetryHandler(
+            session=session,
+            loop=asyncio.get_running_loop(),
+            is_cleanup=lambda: cleanup_started,
+        )
         retry_handler.setLevel(logging.ERROR)
         logging.getLogger('livekit.plugins.openai.realtime').addHandler(retry_handler)
         logger.info("[Retry] OpenAI realtime retry handler attached")
@@ -1000,54 +1482,66 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         """Monitor for interview completion and trigger cleanup"""
         try:
             await asyncio.sleep(5)  # Initial delay
-            
+
             # Send initial state
             if len(questions) > 0 and not questions_asked:
                 # Agent should ask first question automatically
                 logger.info("[QuestionTracker] Waiting for agent to ask first question...")
-            
+
             # Monitor for completion
             timeout = 60 * 30  # 30 minutes max
-            start_time = asyncio.get_event_loop().time()
-            
-            while len(questions_completed) < len(questions):
+            loop_ref = asyncio.get_running_loop()
+            start_time = loop_ref.time()
+
+            def _total_q() -> int:
+                """Include dynamically-added questions in the completion ceiling."""
+                return len(questions) + len(orchestrator.get_dynamic_questions())
+
+            # Snapshot branch-skipped set once per loop iteration so both
+            # the while-condition and the inner early-exit check use the same
+            # consistent value.
+            _branch_skip_snapshot: set = orchestrator.get_questions_to_skip()
+
+            while len(questions_completed | questions_answered_by_user | _branch_skip_snapshot) < _total_q():
+                # Refresh snapshot at the top of each new iteration
+                _branch_skip_snapshot = orchestrator.get_questions_to_skip()
+
                 # Check if cleanup has started
                 if cleanup_started:
                     logger.info("[QuestionTracker] Cleanup started, exiting monitor")
                     break
-                    
+
                 # Check for shutdown request from signal handler
                 if shutdown_requested:
                     logger.info("[QuestionTracker] Shutdown requested, triggering cleanup")
                     await cleanup_agent_and_connections()
                     break
-                
+
                 await asyncio.sleep(5)
-                
-                if asyncio.get_event_loop().time() - start_time > timeout:
+
+                if loop_ref.time() - start_time > timeout:
                     logger.warning("[QuestionTracker] Interview timeout reached")
-                    # Mark any remaining asked questions as complete before timing out
                     for q_num in questions_asked:
                         if q_num not in questions_completed:
                             logger.info(f"[QuestionTracker] Question {q_num} completed (timeout)")
                             await tracker.mark_question_completed(q_num)
                             questions_completed.add(q_num)
-                    # Trigger cleanup on timeout
                     await cleanup_agent_and_connections()
                     break
-                    
-                # Check if all questions have been asked
-                if len(questions_asked) == len(questions):
+
+                # Check if all questions have been addressed (asked, smart-skipped, or branch-skipped)
+                # Reuse the snapshot refreshed at the top of this iteration.
+                if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
                     # Give time for final answer
                     await asyncio.sleep(10)
-                    
+
                     # Mark ALL remaining asked questions as complete
                     for q_num in questions_asked:
                         if q_num not in questions_completed:
                             logger.info(f"[QuestionTracker] Question {q_num} completed (interview ending)")
                             await tracker.mark_question_completed(q_num)
                             questions_completed.add(q_num)
-                    
+
                     # Send completion event to frontend
                     await tracker.send_tracking_event({
                         "type": "interview_completed",
@@ -1056,19 +1550,19 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         "totalQuestions": len(questions),
                         "questionsCompleted": len(questions_completed)
                     })
-                    
+
                     logger.info("[QuestionTracker] Interview complete - agent will deliver closing message")
                     # DO NOT close the OpenAI connection here!
                     # The agent needs to deliver the closing message to the participant
                     # Connection will be closed when participant disconnects
-                    
+
                     logger.info("[QuestionTracker] Waiting for user to disconnect after hearing closing message")
                     break
-            
+
             # Final sync
             await tracker.sync_state()
             logger.info(f"[QuestionTracker] Interview complete. Questions asked: {sorted(questions_asked)}, Completed: {sorted(questions_completed)}")
-            
+
         except asyncio.CancelledError:
             logger.info("[QuestionTracker] Monitor task cancelled")
             # Cleanup will be handled by participant_disconnected or shutdown
@@ -1088,6 +1582,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
     # Initialize the conversation
     try:
+        if not len(getattr(realtime_model, 'sessions', [])) > 0:
+            raise RuntimeError("No realtime sessions available to initialize conversation")
         session = realtime_model.sessions[0]
         session.conversation.item.create(
             llm.ChatMessage(

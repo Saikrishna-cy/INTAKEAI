@@ -100,6 +100,7 @@ class SentimentEngine(BaseEngine):
                 # Associate with current question
                 q_idx = context.current_question_index
                 if q_idx is not None:
+                    result.question_index = q_idx
                     if q_idx not in context.question_sentiments:
                         context.question_sentiments[q_idx] = []
                     context.question_sentiments[q_idx].append(result)
@@ -120,8 +121,37 @@ class SentimentEngine(BaseEngine):
             )
 
         except Exception as e:
-            self.logger.error(f"[Sentiment] Analysis failed: {e}")
-            return EngineResult(engine_name=self.name, success=False, error=str(e))
+            self.logger.warning(f"[Sentiment] OpenAI failed, falling back to local: {e}")
+            try:
+                result = self._analyze_local_fallback(text)
+            except Exception as e2:
+                self.logger.error(f"[Sentiment] Local fallback also failed: {e2}")
+                return EngineResult(engine_name=self.name, success=False, error=str(e2))
+
+            # Mirror the success path: store fallback result in context and return success
+            async with context._lock:
+                context.sentiment_history.append(result)
+                context.current_sentiment = result
+                q_idx = context.current_question_index
+                if q_idx is not None:
+                    result.question_index = q_idx
+                    if q_idx not in context.question_sentiments:
+                        context.question_sentiments[q_idx] = []
+                    context.question_sentiments[q_idx].append(result)
+                recent = context.sentiment_history[-10:]
+                context.overall_sentiment_score = sum(s.score for s in recent) / len(recent)
+
+            return EngineResult(
+                engine_name=self.name,
+                success=True,
+                data={
+                    "label": result.label.value,
+                    "score": result.score,
+                    "confidence": result.confidence,
+                    "question_index": q_idx,
+                    "used_fallback": True,
+                },
+            )
 
     async def _analyze_with_openai(self, text: str) -> SentimentResult:
         """Use OpenAI API for accurate sentiment analysis."""
@@ -209,6 +239,8 @@ class SentimentEngine(BaseEngine):
                 "timestamp": s.timestamp,
                 "label": s.label.value,
                 "score": s.score,
+                "confidence": s.confidence,
+                "question_index": s.question_index,
                 "text_preview": s.utterance_text[:80],
             })
 

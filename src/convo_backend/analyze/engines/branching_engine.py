@@ -163,12 +163,18 @@ class BranchingEngine(BaseEngine):
 
         triggered = []
         for rule in applicable_rules:
-            if rule.rule_id in context.triggered_rules:
-                continue
-
-            if self._evaluate_rule(rule, text, context):
+            # Check-and-mark under lock atomically to prevent double-fire if two
+            # utterance tasks run concurrently and both pass the check before either
+            # appends to triggered_rules inside _apply_rule.
+            async with context._lock:
+                if rule.rule_id in context.triggered_rules:
+                    continue
+                if not self._evaluate_rule(rule, text, context):
+                    continue
+                context.triggered_rules.append(rule.rule_id)
                 triggered.append(rule)
-                await self._apply_rule(rule, context)
+            # Apply outside the lock so the async prompt callback doesn't hold it.
+            await self._apply_rule(rule, context, skip_triggered_append=True)
 
         return EngineResult(
             engine_name=self.name,
@@ -231,50 +237,77 @@ class BranchingEngine(BaseEngine):
             return word_count > int(condition.threshold) if condition.threshold > 0 else word_count > 50
 
         elif ct == BranchConditionType.CUSTOM:
-            self.logger.debug(f"[Branching] Custom condition '{condition.custom_evaluator}' — not yet implemented")
+            self.logger.warning(
+                f"[Branching] Custom condition '{condition.custom_evaluator}' is not implemented "
+                f"— evaluating to False. Rules using this condition will never fire."
+            )
             return False
 
         return False
 
-    def _build_branch_instruction(self, rule: BranchRule, context: InterviewContext) -> str:
-        """Build a plain-text instruction block to inject into the LLM's session instructions."""
+    def _build_branch_instruction(
+        self,
+        applied_skips: List[int],
+        applied_add_questions: List[dict],
+        applied_goto: Optional[int],
+    ) -> str:
+        """Build a plain-text instruction block from the actions that were actually applied.
+
+        Uses the post-apply state rather than the raw rule so the LLM prompt
+        never reflects actions that were rejected (e.g. self-skips, invalid
+        goto targets).
+        """
         lines = [
             "\n\n---",
             "## Interview Flow Update (applied by conditional branching rule)",
             "",
         ]
 
-        if rule.skip_questions:
-            skipped_labels = ", ".join(f"Q{q}" for q in sorted(rule.skip_questions))
+        if applied_skips:
+            skipped_labels = ", ".join(f"Q{q}" for q in sorted(applied_skips))
             lines.append(
                 f"Questions {skipped_labels} have been removed from the interview "
                 f"based on the participant's response."
             )
             lines.append("Do NOT ask these questions — they are no longer relevant.")
 
-        if rule.add_questions:
+        if applied_add_questions:
             lines.append("")
             lines.append("You must now ask the following follow-up question(s) before moving on:")
-            for dq in rule.add_questions:
+            for dq in applied_add_questions:
                 q_text = dq.get("question", "").strip()
                 if q_text:
                     lines.append(f'  - "{q_text}"')
 
-        if rule.goto_question is not None:
-            lines.append(f"\nContinue directly with question {rule.goto_question} next.")
+        if applied_goto is not None:
+            lines.append(f"\nContinue directly with question {applied_goto} next.")
 
         lines.append("---\n")
         return "\n".join(lines)
 
-    async def _apply_rule(self, rule: BranchRule, context: InterviewContext) -> None:
+    async def _apply_rule(self, rule: BranchRule, context: InterviewContext, skip_triggered_append: bool = False) -> None:
         """Apply a triggered rule to modify the question flow."""
+        # Track what is actually applied so the prompt reflects reality, not the raw rule.
+        applied_skips: List[int] = []
+        applied_add_questions: List[dict] = []
+        applied_goto: Optional[int] = None
+
         async with context._lock:
-            context.triggered_rules.append(rule.rule_id)
+            if not skip_triggered_append:
+                context.triggered_rules.append(rule.rule_id)
 
             if rule.skip_questions:
-                context.questions_skipped_by_branch.update(rule.skip_questions)
+                # Guard: a rule cannot skip the question that triggered it
+                valid_skips = [q for q in rule.skip_questions if q != rule.source_question_index]
+                if len(valid_skips) < len(rule.skip_questions):
+                    self.logger.warning(
+                        f"[Branching] Rule '{rule.rule_id}' tried to skip its own source "
+                        f"Q{rule.source_question_index} — ignored"
+                    )
+                context.questions_skipped_by_branch.update(valid_skips)
+                applied_skips = valid_skips
                 self.logger.info(
-                    f"[Branching] Rule '{rule.rule_id}' skipping questions: {rule.skip_questions}"
+                    f"[Branching] Rule '{rule.rule_id}' skipping questions: {valid_skips}"
                 )
 
             if rule.add_questions:
@@ -285,6 +318,7 @@ class BranchingEngine(BaseEngine):
                     dq["_inserted_by_rule"] = rule.rule_id
                     dq["_insert_after"] = insert_after
                     context.dynamic_questions.append(dq)
+                    applied_add_questions.append(dq)
 
                     try:
                         pos = context.question_order.index(insert_after) + 1 + i
@@ -298,7 +332,12 @@ class BranchingEngine(BaseEngine):
 
             if rule.goto_question is not None:
                 target = rule.goto_question
-                if target in context.question_order:
+                if target in context.questions_asked or target in context.questions_completed:
+                    self.logger.warning(
+                        f"[Branching] Rule '{rule.rule_id}' cannot goto Q{target} "
+                        f"— already asked/completed"
+                    )
+                elif target in context.question_order:
                     context.question_order.remove(target)
                     current_pos = (
                         context.question_order.index(rule.source_question_index)
@@ -306,12 +345,13 @@ class BranchingEngine(BaseEngine):
                         else 0
                     )
                     context.question_order.insert(current_pos + 1, target)
+                    applied_goto = target
                     self.logger.info(
                         f"[Branching] Rule '{rule.rule_id}' jumping to question {target}"
                     )
 
         if self._prompt_update_callback:
-            instruction = self._build_branch_instruction(rule, context)
+            instruction = self._build_branch_instruction(applied_skips, applied_add_questions, applied_goto)
             try:
                 await self._prompt_update_callback(instruction)
             except Exception as exc:

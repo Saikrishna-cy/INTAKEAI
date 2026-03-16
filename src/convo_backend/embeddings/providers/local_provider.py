@@ -4,6 +4,7 @@ Wraps the existing SentenceTransformer implementation.
 """
 
 import asyncio
+import concurrent.futures
 import logging
 from typing import List, Optional
 import numpy as np
@@ -18,6 +19,9 @@ logger = logging.getLogger("local-embedding-provider")
 # Shared model cache to prevent multiple loads
 _MODEL_CACHE = {}
 _MODEL_LOCK = threading.Lock()
+
+# Explicit thread pool — avoids asyncio's default-executor shutdown issue on Python 3.14+
+_LOCAL_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="convo-local-emb")
 
 
 class LocalEmbeddingProvider(EmbeddingProvider):
@@ -48,8 +52,10 @@ class LocalEmbeddingProvider(EmbeddingProvider):
             return
         
         try:
-            # Load model in thread to avoid blocking
-            await asyncio.to_thread(self._load_model)
+            # Load model in thread to avoid blocking.
+            # Use explicit pool so the call works even when the loop's default
+            # executor has been shut down (Python 3.14+ subprocess job contexts).
+            await asyncio.wrap_future(_LOCAL_THREAD_POOL.submit(self._load_model))
             self._initialized = True
             logger.info(f"Initialized local embedding provider with model: {self.model_name}")
         except Exception as e:
@@ -85,11 +91,11 @@ class LocalEmbeddingProvider(EmbeddingProvider):
             await self.initialize()
         
         # Run encoding in thread pool to avoid blocking
-        embedding = await asyncio.to_thread(
-            self.model.encode,
-            text,
-            convert_to_numpy=True,
-            show_progress_bar=False
+        embedding = await asyncio.wrap_future(
+            _LOCAL_THREAD_POOL.submit(
+                self.model.encode, text,
+                convert_to_numpy=True, show_progress_bar=False,
+            )
         )
         
         return embedding
@@ -108,12 +114,11 @@ class LocalEmbeddingProvider(EmbeddingProvider):
             await self.initialize()
         
         # Batch encoding is more efficient
-        embeddings = await asyncio.to_thread(
-            self.model.encode,
-            texts,
-            convert_to_numpy=True,
-            show_progress_bar=False,
-            batch_size=32
+        embeddings = await asyncio.wrap_future(
+            _LOCAL_THREAD_POOL.submit(
+                self.model.encode, texts,
+                convert_to_numpy=True, show_progress_bar=False, batch_size=32,
+            )
         )
         
         return [embedding for embedding in embeddings]

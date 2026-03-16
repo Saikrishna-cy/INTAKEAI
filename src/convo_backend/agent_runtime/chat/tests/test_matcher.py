@@ -102,7 +102,7 @@ async def test_detect_preanswered_questions_delegates_to_matcher() -> None:
 
     assert result == {2, 4}
     detect_mock.assert_awaited_once_with(
-        user_speech="I already answered those topics.",
+        "I already answered those topics.",
         exclude_indices={1, 3},
         threshold=0.55,
     )

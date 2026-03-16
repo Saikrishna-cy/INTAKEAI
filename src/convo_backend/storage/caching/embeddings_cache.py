@@ -115,7 +115,14 @@ async def get_or_create_question_embeddings(
             vec = await provider.embed_batch([q.get("question", "")])
             embeddings_in_order.append(list(map(float, vec[0])))
         else:
-            embeddings_in_order.append(embeddings_by_id.get(qid))
+            cached = embeddings_by_id.get(qid)
+            if cached is None:
+                # Cache miss for a known-id question — compute and store ad-hoc
+                logger.warning(f"[EmbCache] Cache miss for qid={qid}, computing ad-hoc")
+                vec = await provider.embed_batch([q.get("question", "")])
+                cached = list(map(float, vec[0]))
+                embeddings_by_id[qid] = cached
+            embeddings_in_order.append(cached)
 
     return embeddings_in_order, provider_name, model_name
 

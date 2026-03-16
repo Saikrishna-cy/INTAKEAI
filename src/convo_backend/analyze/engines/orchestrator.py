@@ -212,9 +212,17 @@ class InterviewOrchestrator:
                 logger.error(f"[Orchestrator] Engine '{name}' init failed: {e}")
                 errors.append((name, str(e)))
 
+        critical_failed = [name for name, _ in errors if name in {"sentiment", "branching"}]
+        if critical_failed:
+            logger.error(
+                f"[Orchestrator] Critical engine(s) failed to initialize: {critical_failed} "
+                f"— orchestrator will NOT be marked initialized"
+            )
+            raise RuntimeError(f"Critical engine initialization failed: {critical_failed}")
+
         self._initialized = True
         if errors:
-            logger.warning(f"[Orchestrator] {len(errors)} engine(s) failed to initialize: {errors}")
+            logger.warning(f"[Orchestrator] Non-critical engine(s) failed to initialize: {errors}")
 
     async def on_agent_speech(self, text: str) -> List[EngineResult]:
         """Route agent speech to all engines. Returns list of results."""
@@ -225,7 +233,10 @@ class InterviewOrchestrator:
         results = []
 
         for name in self._engine_order:
-            engine = self._engines[name]
+            engine = self._engines.get(name)
+            if engine is None:
+                logger.warning(f"[Orchestrator] Engine '{name}' in order list but not registered — skipping")
+                continue
             result = await engine.safe_process(engine.process_agent_speech, text, self._context)
             results.append(result)
 
@@ -253,7 +264,10 @@ class InterviewOrchestrator:
 
         results = []
         for name in self._engine_order:
-            engine = self._engines[name]
+            engine = self._engines.get(name)
+            if engine is None:
+                logger.warning(f"[Orchestrator] Engine '{name}' in order list but not registered — skipping")
+                continue
             result = await engine.safe_process(engine.process_user_speech, text, self._context)
             results.append(result)
 

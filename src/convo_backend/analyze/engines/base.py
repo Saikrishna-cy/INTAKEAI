@@ -40,6 +40,7 @@ class SentimentResult:
     utterance_text: str = ""
     speaker: str = ""
     timestamp: float = 0.0
+    question_index: int = 0  # Which question this utterance belongs to (1-indexed; 0 = unknown)
 
 
 # ---------------------------------------------------------------------------

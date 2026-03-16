@@ -211,6 +211,7 @@ class InterviewMemoryEngine(BaseEngine):
         # question summary is finalised. Set by agent.py if session
         # instruction updates are supported.
         self._context_update_callback: Optional[Callable] = None
+        self._utterances_lock: Optional[asyncio.Lock] = None  # Created in initialize() — requires running event loop
 
     # ------------------------------------------------------------------
     # External API
@@ -229,6 +230,7 @@ class InterviewMemoryEngine(BaseEngine):
 
     async def initialize(self, context: InterviewContext) -> None:
         """Initialise OpenAI client for LLM summarization (optional)."""
+        self._utterances_lock = asyncio.Lock()  # Must be created inside the running event loop
         if self._use_llm:
             try:
                 import openai as _openai
@@ -268,20 +270,22 @@ class InterviewMemoryEngine(BaseEngine):
             )
 
         # Accumulate — capped to prevent unbounded memory growth (fix #22)
-        bucket = self._question_utterances.setdefault(q_idx, [])
-        if len(bucket) < _MAX_UTTERANCES_PER_QUESTION:
-            bucket.append(text)
-        else:
-            # Replace the oldest utterance with the newest to keep recent context
-            bucket.pop(0)
-            bucket.append(text)
-            self.logger.debug(
-                f"[Memory] Q{q_idx} utterance buffer full ({_MAX_UTTERANCES_PER_QUESTION}); "
-                f"oldest entry replaced"
-            )
+        async with self._utterances_lock:
+            bucket = self._question_utterances.setdefault(q_idx, [])
+            if len(bucket) < _MAX_UTTERANCES_PER_QUESTION:
+                bucket.append(text)
+            else:
+                # Replace the oldest utterance with the newest to keep recent context
+                bucket.pop(0)
+                bucket.append(text)
+                self.logger.debug(
+                    f"[Memory] Q{q_idx} utterance buffer full ({_MAX_UTTERANCES_PER_QUESTION}); "
+                    f"oldest entry replaced"
+                )
+            combined = " ".join(self._question_utterances[q_idx])
 
-        # Score and extract
-        combined = " ".join(self._question_utterances[q_idx])
+        # Score and extract (computed outside lock — pure CPU work on local copy)
+
         completeness = _score_completeness(combined)
         keywords = _extract_keywords(combined, 6)
 
@@ -323,7 +327,8 @@ class InterviewMemoryEngine(BaseEngine):
 
         Returns the summary string.
         """
-        utterances = self._question_utterances.get(question_index, [])
+        async with self._utterances_lock:
+            utterances = list(self._question_utterances.get(question_index, []))
         if not utterances:
             return ""
 
@@ -379,6 +384,9 @@ class InterviewMemoryEngine(BaseEngine):
                 temperature=0.1,
                 max_tokens=90,
             )
+            if not response.choices:
+                self.logger.warning("[Memory] OpenAI returned empty choices — using extractive fallback")
+                return _summarize_extractive(utterances)
             content = response.choices[0].message.content
             if content is None:
                 return _summarize_extractive(utterances)

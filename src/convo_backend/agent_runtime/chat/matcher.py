@@ -135,13 +135,24 @@ async def detect_preanswered_questions(
         return set()
 
     try:
+        logger.info(
+            f"[ChatMatcher] Running Smart Skip detection: "
+            f"matcher={type(matcher).__name__}, "
+            f"text_len={len(user_text.strip())}, "
+            f"exclude_indices={sorted(exclude_indices)}, "
+            f"threshold={threshold:.2f}"
+        )
         matched = await matcher.detect_answered_questions(
-            user_speech=user_text,
+            user_text,
             exclude_indices=exclude_indices,
             threshold=threshold,
         )
 
         if not matched:
+            logger.info(
+                f"[ChatMatcher] Smart Skip found no pre-answered questions "
+                f"(exclude_indices={sorted(exclude_indices)}, threshold={threshold:.2f})"
+            )
             return set()
 
         result = set(matched)
