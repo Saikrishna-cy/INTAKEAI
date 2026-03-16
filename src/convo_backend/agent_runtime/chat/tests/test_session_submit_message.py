@@ -200,6 +200,8 @@ async def test_submit_user_message_asks_followup_for_shallow_answer(monkeypatch)
     - increment follow-up count
     - generate one follow-up
     """
+    monkeypatch.delenv("CHAT_DISABLE_FOLLOWUPS", raising=False)
+
     memory_engine = DummyMemoryEngine(completeness_score=0.10)
     orchestrator = DummyOrchestrator(memory_engine=memory_engine)
     orchestrator.get_questions_to_skip = lambda: set()
@@ -254,6 +256,82 @@ async def test_submit_user_message_asks_followup_for_shallow_answer(monkeypatch)
     assert response.assistant_message.meta["type"] == "follow_up"
     assert response.assistant_message.meta["question_index"] == 1
     assert response.assistant_message.content == "Could you tell me a bit more about that?"
+
+
+@pytest.mark.asyncio
+async def test_submit_user_message_skips_followup_when_disabled_by_env(monkeypatch) -> None:
+    """
+    With CHAT_DISABLE_FOLLOWUPS=true, a shallow answer should:
+    - finalize the current question
+    - move to the next primary question
+    - format the next question deterministically
+    - never call the LLM for that transition
+    """
+    monkeypatch.setenv("CHAT_DISABLE_FOLLOWUPS", "true")
+
+    memory_engine = DummyMemoryEngine(completeness_score=0.10)
+    orchestrator = DummyOrchestrator(memory_engine=memory_engine)
+    orchestrator.get_questions_to_skip = lambda: set()
+
+    session = ChatInterviewSession(
+        session_id="chat_submit_followup_disabled",
+        participant_id="participant_001",
+        participant_language="en",
+    )
+    session.status = "active"
+    session.study = {"id": "study_001", "endMessage": "Done."}
+    session.questions = [
+        {"question": "Question one"},
+        {"question": "Question two"},
+    ]
+    session.current_question = 1
+    session.questions_asked = {1}
+    session.orchestrator = orchestrator
+    session.matcher = object()
+
+    session.interview_context = SimpleNamespace(
+        current_question_index=1,
+        questions_asked={1},
+        questions_completed=set(),
+        questions_skipped_by_user=set(),
+        questions_skipped_by_branch=set(),
+        dynamic_questions=[],
+        _lock=DummyAsyncLock(),
+        get_next_question_index=lambda: 2,
+    )
+
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.session.detect_preanswered_questions",
+        AsyncMock(return_value=set()),
+    )
+    llm_reply_mock = AsyncMock(return_value="This should not be used.")
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.session.generate_assistant_reply",
+        llm_reply_mock,
+    )
+    finalize_mock = AsyncMock()
+    followup_mock = AsyncMock(return_value="Could you tell me a bit more about that?")
+    monkeypatch.setattr(session, "_finalize_current_question", finalize_mock)
+    monkeypatch.setattr(session, "_generate_followup_message", followup_mock)
+    monkeypatch.setattr(session, "_persist_transcript_snapshot", AsyncMock())
+
+    response = await session.submit_user_message("Not sure.")
+
+    finalize_mock.assert_awaited_once_with(1)
+    followup_mock.assert_not_awaited()
+    llm_reply_mock.assert_not_awaited()
+
+    assert session.current_question == 2
+    assert session.questions_asked == {1, 2}
+    assert session.interview_context.questions_asked == {1, 2}
+    assert session.interview_context.current_question_index == 2
+    assert session.followup_counts == {}
+    assert response.assistant_message.meta["type"] == "main_question"
+    assert response.assistant_message.meta["question_index"] == 2
+    assert (
+        response.assistant_message.content
+        == "Thank you. Moving to the next question. Question two"
+    )
 
 
 @pytest.mark.asyncio

@@ -328,6 +328,33 @@ CHAT_INTERVIEW_MODEL
 
 ---
 
+# Runtime Flags
+
+## Disable Follow-Ups For Demo Mode
+
+Environment variable:
+
+```
+CHAT_DISABLE_FOLLOWUPS
+```
+
+Expected values:
+
+- `true` disables follow-up questions entirely
+- unset or `false` preserves the current follow-up behavior
+
+Use case:
+
+- demo mode, where Convo should move directly between primary questions without asking follow-ups
+
+Notes:
+
+- this is enforced in backend runtime decision logic, not just prompts
+- when enabled, later question transitions use a fixed backend message followed by the exact next primary question text
+- restart the backend service after changing the env var
+
+---
+
 # Semantic Matching
 
 File:

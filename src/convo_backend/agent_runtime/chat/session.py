@@ -71,6 +71,7 @@ logger = logging.getLogger("convo-chat-session")
 
 # UX-only hint for frontend typing indicator
 _DEFAULT_TYPING_HINT_MS = 900
+_DEMO_MODE_NEXT_QUESTION_PREFIX = "Thank you. Moving to the next question."
 
 # Deterministic MVP rule:
 # allow a single follow-up if the answer is shallow
@@ -123,6 +124,9 @@ class ChatInterviewSession:
         self.requested_participant_language = participant_language
         self._use_mock_data = (
             os.getenv("CHAT_INTERVIEW_USE_MOCK_DATA", "false").strip().lower() == "true"
+        )
+        self._disable_followups = (
+            os.getenv("CHAT_DISABLE_FOLLOWUPS", "false").strip().lower() == "true"
         )
 
         # Loaded interview configuration
@@ -541,7 +545,8 @@ class ChatInterviewSession:
             used_followups = self.followup_counts.get(current_q, 0)
 
             if (
-                completeness_score < _SHALLOW_COMPLETENESS_THRESHOLD
+                not self._disable_followups
+                and completeness_score < _SHALLOW_COMPLETENESS_THRESHOLD
                 and used_followups < _MAX_FOLLOWUPS_PER_QUESTION
             ):
                 ask_followup = True
@@ -1055,6 +1060,9 @@ class ChatInterviewSession:
         The LLM may add a short acknowledgment/transition, but it must ask
         the exact supplied question text.
         """
+        if self._disable_followups:
+            return f"{_DEMO_MODE_NEXT_QUESTION_PREFIX} {next_question_text}"
+
         instructions = (
             self._build_current_instructions()
             + "\n\n"
