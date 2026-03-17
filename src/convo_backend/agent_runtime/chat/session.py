@@ -71,7 +71,7 @@ logger = logging.getLogger("convo-chat-session")
 
 # UX-only hint for frontend typing indicator
 _DEFAULT_TYPING_HINT_MS = 900
-_DEMO_MODE_NEXT_QUESTION_PREFIX = "Thank you. Moving to the next question."
+_DEMO_MODE_NEXT_QUESTION_PREFIX = "Dank u wel. Dan gaan we door naar de volgende vraag."
 
 # Deterministic MVP rule:
 # allow a single follow-up if the answer is shallow
@@ -833,7 +833,7 @@ class ChatInterviewSession:
             "goal": "Smoke test the text-based interview runtime end-to-end.",
             "context": "This is mock data used for local backend validation.",
             "language": "en",
-            "endMessage": "This concludes our mock interview. Thank you for your time.",
+            "endMessage": "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
         }
 
         questions = [
@@ -979,9 +979,9 @@ class ChatInterviewSession:
         if self.study:
             return self.study.get(
                 "endMessage",
-                "This concludes our interview. Thank you for your time.",
+                "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
             )
-        return "This concludes our interview. Thank you for your time."
+        return "Hiermee sluiten we ons interview af. Bedankt voor uw tijd."
 
     async def _generate_opening_message(self, first_question_text: str) -> str:
         """

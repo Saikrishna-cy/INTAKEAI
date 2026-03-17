@@ -92,7 +92,7 @@ async def test_start_returns_first_question_and_updates_state(monkeypatch) -> No
     session.status = "active"
     session.study = {
         "id": "study_001",
-        "endMessage": "This concludes our interview. Thank you for your time.",
+        "endMessage": "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
     }
     session.questions = [
         {"question": "Tell me about the last time you used a travel booking product."},
@@ -153,7 +153,7 @@ async def test_start_returns_closing_message_when_no_questions(monkeypatch) -> N
     session.status = "active"
     session.study = {
         "id": "study_001",
-        "endMessage": "This concludes our mock interview. Thank you for your time.",
+        "endMessage": "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
     }
     session.questions = []
     session.interview_context = SimpleNamespace(
@@ -173,7 +173,7 @@ async def test_start_returns_closing_message_when_no_questions(monkeypatch) -> N
     assert response.interview_completed is True
     assert response.assistant_message.meta["type"] == "closing"
     assert response.assistant_message.content == (
-        "This concludes our mock interview. Thank you for your time."
+        "Hiermee sluiten we ons interview af. Bedankt voor uw tijd."
     )
 
     assert session.status == "completed"
