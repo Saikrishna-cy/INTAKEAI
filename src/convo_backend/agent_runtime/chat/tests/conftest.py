@@ -102,7 +102,7 @@ def mock_study_bundle() -> Dict[str, Any]:
             "goal": "Smoke test the text-based interview runtime end-to-end.",
             "context": "This is mock data used for local backend validation.",
             "language": "en",
-            "endMessage": "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
+            "endMessage": "Thank you for your time, this concludes the interview",
         },
         "questions": [
             {

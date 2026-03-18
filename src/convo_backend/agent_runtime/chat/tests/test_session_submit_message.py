@@ -330,7 +330,7 @@ async def test_submit_user_message_skips_followup_when_disabled_by_env(monkeypat
     assert response.assistant_message.meta["question_index"] == 2
     assert (
         response.assistant_message.content
-        == "Dank u wel. Dan gaan we door naar de volgende vraag. Question two"
+        == "Thank you. Moving to the next question. Question two"
     )
 
 
@@ -353,7 +353,7 @@ async def test_submit_user_message_completes_interview_when_no_next_question(mon
     session.status = "active"
     session.study = {
         "id": "study_001",
-        "endMessage": "Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
+        "endMessage": "Thank you for your time, this concludes the interview",
     }
     session.questions = [{"question": "Final question"}]
     session.current_question = 1
@@ -385,7 +385,7 @@ async def test_submit_user_message_completes_interview_when_no_next_question(mon
     assert response.interview_completed is True
     assert response.assistant_message.meta["type"] == "closing"
     assert response.assistant_message.content == (
-        "Hiermee sluiten we ons interview af. Bedankt voor uw tijd."
+        "Thank you for your time, this concludes the interview"
     )
     assert session.status == "completed"
     assert session.current_question is None

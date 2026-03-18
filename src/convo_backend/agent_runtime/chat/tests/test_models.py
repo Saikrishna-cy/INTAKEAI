@@ -135,7 +135,7 @@ def test_chat_turn_response_completed_flag() -> None:
     """
     message = ChatMessage(
         role="assistant",
-        content="Hiermee sluiten we ons interview af. Bedankt voor uw tijd.",
+        content="Thank you for your time, this concludes the interview",
         timestamp=1710000002.0,
         meta={"type": "closing"},
     )
