@@ -1,28 +1,53 @@
 """
-API endpoint for handling study translation requests from database triggers.
-This endpoint receives requests when new studies are created and queues them
-for background translation.
+Transitional translation API wrapper.
+
+Purpose
+-------
+This file is kept temporarily so existing deployment and trigger paths do not
+break while the backend is consolidated under:
+
+    src/convo_backend/api/
+
+Important change
+----------------
+This file is no longer the host for chat interview routes.
+Chat interviews, clips, highlight reels, study data, and health should live in
+the unified API app/route tree instead.
+
+Scope of this file now
+----------------------
+- translation queue endpoint
+- translation status endpoint
+- optional local health endpoint for this translation wrapper
+
+Planned future state
+--------------------
+Delete this file once all callers are migrated to the unified API app.
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime
+from typing import Optional
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from typing import Optional
-from datetime import datetime
-import logging
-import asyncio
-import os
 
-from convo_backend.api.routes.chat_interviews import router as chat_interviews_router
-from convo_backend.collect.translation.background_translator import get_translation_service
+from convo_backend.collect.translation.background_translator import (
+    get_translation_service,
+)
 
-# Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("translation-api")
 
-# Create FastAPI app
-app = FastAPI(title="Translation API", version="1.0.0")
+app = FastAPI(
+    title="Translation API (Transitional Wrapper)",
+    version="1.1.0",
+)
 
 default_allowed_origins = [
     "http://localhost:3000",
@@ -30,11 +55,13 @@ default_allowed_origins = [
     "https://getconvo.ai",
     "https://www.getconvo.ai",
 ]
+
 configured_allowed_origins = [
     origin.strip()
     for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
     if origin.strip()
 ]
+
 allowed_origins = list(dict.fromkeys(default_allowed_origins + configured_allowed_origins))
 
 app.add_middleware(
@@ -44,9 +71,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Mount chat interview endpoints for the text-based interview runtime.
-app.include_router(chat_interviews_router)
 
 
 class TranslateStudyRequest(BaseModel):
@@ -61,32 +85,30 @@ class TranslateStudyRequest(BaseModel):
 @app.post("/api/translate-study")
 async def translate_study(
     request: TranslateStudyRequest,
-    background_tasks: BackgroundTasks
+    background_tasks: BackgroundTasks,
 ):
     """
-    Endpoint to queue a study for background translation.
-    Called by database trigger when a new study is created.
+    Queue a study for background translation.
 
-    Args:
-        request: Translation request with study details
-        background_tasks: FastAPI background tasks handler
-
-    Returns:
-        JSON response with status
+    This endpoint is primarily used by database-triggered or operational flows.
+    It intentionally returns HTTP 200 even on queueing failure so study creation
+    is not blocked by translation subsystem issues.
     """
     try:
-        logger.info(f"Received translation request for study {request.study_id}")
-
-        # Get the translation service
-        service = await get_translation_service()
-
-        # Queue the translation job
-        await service.queue_translation(
-            study_id=request.study_id,
-            study_language=request.study_language
+        logger.info(
+            "Received translation request for study_id=%s language=%s manual_trigger=%s",
+            request.study_id,
+            request.study_language,
+            request.manual_trigger,
         )
 
-        # Start the worker if not already running
+        service = await get_translation_service()
+
+        await service.queue_translation(
+            study_id=request.study_id,
+            study_language=request.study_language,
+        )
+
         if not service._is_running:
             background_tasks.add_task(service.start_worker)
             logger.info("Started background translation worker")
@@ -96,62 +118,73 @@ async def translate_study(
             content={
                 "status": "success",
                 "message": f"Translation queued for study {request.study_id}",
+                "study_id": request.study_id,
                 "study_language": request.study_language,
-                "manual_trigger": request.manual_trigger
-            }
+                "manual_trigger": request.manual_trigger,
+            },
         )
 
-    except Exception as e:
-        logger.error(f"Failed to queue translation for study {request.study_id}: {e}")
-        # Return success anyway so we don't block study creation
+    except Exception as exc:
+        logger.error(
+            "Failed to queue translation for study_id=%s: %s",
+            request.study_id,
+            exc,
+        )
+
+        # Preserve old non-blocking behavior for upstream callers.
         return JSONResponse(
             status_code=200,
             content={
                 "status": "error",
-                "message": str(e),
-                "study_id": request.study_id
-            }
+                "message": str(exc),
+                "study_id": request.study_id,
+            },
         )
 
 
 @app.get("/api/translation-status/{study_id}")
 async def get_translation_status(study_id: str):
     """
-    Get the translation status for a specific study.
+    Return translation status for a study.
 
-    Args:
-        study_id: UUID of the study
-
-    Returns:
-        JSON response with translation status
+    This remains a placeholder until status retrieval is moved into the unified
+    study-data or translation route family.
     """
     try:
-        # This would check the database for translation progress
-        # For now, return a placeholder
         return JSONResponse(
             status_code=200,
             content={
                 "study_id": study_id,
                 "status": "pending",
-                "message": "Translation status endpoint not fully implemented"
-            }
+                "message": "Translation status endpoint not fully implemented",
+            },
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
-    return {"status": "healthy", "service": "translation-api"}
+    """
+    Transitional wrapper health endpoint.
+
+    Note:
+    The canonical backend health endpoint should move to:
+        src/convo_backend/api/routes/health.py
+    """
+    return {
+        "status": "healthy",
+        "service": "translation-api-wrapper",
+        "mode": "transitional",
+    }
 
 
 if __name__ == "__main__":
     import uvicorn
-    # Run the API server
+
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=8001,  # Different port from main agent
-        log_level="info"
+        port=8001,
+        log_level="info",
     )
