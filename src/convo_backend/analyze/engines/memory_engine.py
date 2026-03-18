@@ -7,51 +7,32 @@ instructions so it never repeats itself and probes at the right depth.
 
 Features
 --------
-- Per-question answer accumulation and LLM-powered summarization (gpt-4o-mini)
+- Per-question answer accumulation and provider-driven summarization
 - Local TF-keyword summarization fallback (no extra dependencies)
 - Answer completeness/depth scoring (0.0 shallow → 1.0 thorough)
 - Key topic extraction per answer
 - Context injection string — append to session instructions mid-interview
-- Callback hook so agent.py can push updates to the RealtimeModel session
+- Callback hook so agent.py can push updates to the runtime instructions
 
-Integration in agent.py
------------------------
-    from convo_backend.analyze.engines.memory_engine import InterviewMemoryEngine
+Why this file changed
+---------------------
+This engine previously created an OpenAI client directly and hardcoded model
+selection in the engine itself.
 
-    memory_engine = InterviewMemoryEngine()
-    orchestrator.register_engine(memory_engine)
+That tightly coupled interview memory summarization to one vendor and made
+provider migration harder.
 
-    # Store base_prompt so we can extend it later
-    base_prompt = create_interview_guide(study, questions, agent, participant_language)
-
-    # In on_agent_speech_committed, after detecting a question transition:
-    async def _on_question_transition(prev_q_idx: int, context: InterviewContext):
-        q_text = questions[prev_q_idx - 1].get('question', '') if prev_q_idx <= len(questions) else ''
-        await memory_engine.finalize_question_summary(prev_q_idx, q_text, context)
-        ctx_str = memory_engine.build_context_injection_string(context)
-        if ctx_str:
-            updated_instructions = base_prompt + ctx_str
-            try:
-                current_session = realtime_model.sessions[0]
-                # LiveKit ≥0.10: session.session.update
-                if hasattr(current_session, 'session') and hasattr(current_session.session, 'update'):
-                    await current_session.session.update(instructions=updated_instructions)
-                # Older LiveKit: _session.update
-                elif hasattr(current_session, '_session') and hasattr(current_session._session, 'update'):
-                    await current_session._session.update(instructions=updated_instructions)
-            except Exception as e:
-                logger.debug(f"[Memory] Session update skipped: {e}")
-
-    asyncio.create_task(_on_question_transition(prev_question, context))
+This version:
+- keeps the same engine behavior
+- keeps extractive fallback
+- moves provider/model resolution into the shared LLM layer
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import re
-import time
 from collections import Counter
 from typing import Callable, Dict, List, Optional, Set
 
@@ -60,10 +41,15 @@ from convo_backend.analyze.engines.base import (
     EngineResult,
     InterviewContext,
 )
+from convo_backend.llm.model_config import (
+    get_memory_summarization_model,
+    get_memory_summarization_temperature,
+)
+from convo_backend.llm.provider_registry import get_memory_text_provider
 
 logger = logging.getLogger("convo-engine-memory")
 
-# Fix #22: Cap utterances per question to prevent unbounded memory growth.
+# Cap utterances per question to prevent unbounded memory growth.
 # At ~20 words/utterance × 50 = 1000 words max stored per question.
 _MAX_UTTERANCES_PER_QUESTION = 50
 
@@ -87,7 +73,6 @@ _STOP_WORDS: Set[str] = {
     "things", "lot", "bit", "say", "said", "kind", "sort", "right", "actually",
 }
 
-# Phrases that indicate a reasoned, specific, or deep answer
 _DEPTH_SIGNALS: List[str] = [
     "because", "the reason", "specifically", "in particular", "especially",
     "for example", "for instance", "such as", "notably", "primarily",
@@ -96,7 +81,6 @@ _DEPTH_SIGNALS: List[str] = [
     "the main", "the biggest", "the most important",
 ]
 
-# Phrases that indicate a shallow or deflecting answer
 _SHALLOW_SIGNALS: List[str] = [
     "i don't know", "not sure", "no idea", "nothing really", "i guess",
     "maybe", "probably", "not really", "not much", "not applicable",
@@ -122,7 +106,7 @@ def _score_completeness(text: str) -> float:
 
     Weights
     -------
-    45% word count   — more words generally = more content (ceiling at 70 words)
+    45% word count       — more words generally = more content
     25% lexical richness — unique meaningful words relative to total
     30% depth signals    — presence of reasoning / example phrases
     -N  shallow penalty  — deflecting / don't-know phrases reduce the score
@@ -134,19 +118,15 @@ def _score_completeness(text: str) -> float:
     words = text_lower.split()
     word_count = len(words)
 
-    # 1. Word-count component (sigmoidal, saturates at 70)
     wc_score = min(1.0, word_count / 70)
 
-    # 2. Lexical richness
     meaningful = [w for w in words if len(w) > 3 and w not in _STOP_WORDS]
     unique_ratio = len(set(meaningful)) / max(len(meaningful), 1)
     richness_score = min(1.0, unique_ratio * 1.4)
 
-    # 3. Depth signals
     depth_hits = sum(1 for phrase in _DEPTH_SIGNALS if phrase in text_lower)
     depth_score = min(1.0, depth_hits / 3)
 
-    # 4. Shallow penalty
     shallow_hits = sum(1 for phrase in _SHALLOW_SIGNALS if phrase in text_lower)
     penalty = min(0.5, shallow_hits * 0.18)
 
@@ -173,7 +153,9 @@ def _summarize_extractive(utterances: List[str], max_chars: int = 220) -> str:
         scored.append((score, sent))
 
     scored.sort(key=lambda x: x[0], reverse=True)
-    result, chars = [], 0
+
+    result: List[str] = []
+    chars = 0
     for _, sent in scored:
         if chars + len(sent) > max_chars:
             break
@@ -181,11 +163,6 @@ def _summarize_extractive(utterances: List[str], max_chars: int = 220) -> str:
         chars += len(sent)
 
     return ". ".join(result[:3]).strip() or full_text[:max_chars]
-
-
-# ---------------------------------------------------------------------------
-# Memory Engine
-# ---------------------------------------------------------------------------
 
 
 class InterviewMemoryEngine(BaseEngine):
@@ -200,18 +177,22 @@ class InterviewMemoryEngine(BaseEngine):
 
     def __init__(self, use_llm_summarization: bool = True):
         super().__init__("memory")
-        self._client = None
+
+        # Provider-driven summarization state
+        self._provider = None
         self._use_llm = use_llm_summarization
-        self._model = "gpt-4o-mini"
+        self._model = get_memory_summarization_model()
+        self._temperature = get_memory_summarization_temperature()
 
         # Raw utterances accumulated per question index (1-indexed)
         self._question_utterances: Dict[int, List[str]] = {}
 
-        # Optional callback: called with updated context string when a
-        # question summary is finalised. Set by agent.py if session
-        # instruction updates are supported.
+        # Optional callback invoked when memory changes
         self._context_update_callback: Optional[Callable] = None
-        self._utterances_lock: Optional[asyncio.Lock] = None  # Created in initialize() — requires running event loop
+
+        # Created inside initialize() because asyncio primitives should be created
+        # while a running event loop exists.
+        self._utterances_lock: Optional[asyncio.Lock] = None
 
     # ------------------------------------------------------------------
     # External API
@@ -220,7 +201,10 @@ class InterviewMemoryEngine(BaseEngine):
     def set_context_update_callback(self, callback: Callable) -> None:
         """
         Register an async callback invoked whenever interview memory changes.
-        Signature: async def callback(context_string: str) -> None
+
+        Expected signature
+        ------------------
+        async def callback(context_string: str) -> None
         """
         self._context_update_callback = callback
 
@@ -229,20 +213,29 @@ class InterviewMemoryEngine(BaseEngine):
     # ------------------------------------------------------------------
 
     async def initialize(self, context: InterviewContext) -> None:
-        """Initialise OpenAI client for LLM summarization (optional)."""
-        self._utterances_lock = asyncio.Lock()  # Must be created inside the running event loop
+        """
+        Initialize summarization provider when enabled.
+
+        Behavior
+        --------
+        - Always initializes the utterance lock
+        - Tries to resolve a shared LLM provider when LLM summarization is enabled
+        - Falls back to local extractive summarization if provider init fails
+        """
+        self._utterances_lock = asyncio.Lock()
+
         if self._use_llm:
             try:
-                import openai as _openai
-                import os
-                api_key = os.getenv("OPENAI_API_KEY")
-                if api_key:
-                    self._client = _openai.AsyncOpenAI(api_key=api_key)
-                    self.logger.info(f"[Memory] LLM summarization enabled ({self._model})")
-                else:
-                    self.logger.warning("[Memory] OPENAI_API_KEY missing — using extractive summarization")
-            except ImportError:
-                self.logger.warning("[Memory] openai package not available — using extractive summarization")
+                self._provider = get_memory_text_provider()
+                self.logger.info(
+                    f"[Memory] LLM summarization enabled "
+                    f"(provider={getattr(self._provider, 'provider_name', 'unknown')}, model={self._model})"
+                )
+            except Exception as exc:
+                self._provider = None
+                self.logger.warning(
+                    f"[Memory] LLM summarization unavailable ({exc}) — using extractive summarization"
+                )
 
         self._initialized = True
         self.logger.info("[Memory] Engine initialized")
@@ -258,38 +251,37 @@ class InterviewMemoryEngine(BaseEngine):
         """
         if not text or len(text.strip()) < 5:
             return EngineResult(
-                engine_name=self.name, success=True,
+                engine_name=self.name,
+                success=True,
                 data={"skipped": True, "reason": "too_short"},
             )
 
         q_idx = context.current_question_index
         if q_idx is None:
             return EngineResult(
-                engine_name=self.name, success=True,
+                engine_name=self.name,
+                success=True,
                 data={"skipped": True, "reason": "no_active_question"},
             )
 
-        # Accumulate — capped to prevent unbounded memory growth (fix #22)
         async with self._utterances_lock:
             bucket = self._question_utterances.setdefault(q_idx, [])
+
             if len(bucket) < _MAX_UTTERANCES_PER_QUESTION:
                 bucket.append(text)
             else:
-                # Replace the oldest utterance with the newest to keep recent context
                 bucket.pop(0)
                 bucket.append(text)
                 self.logger.debug(
                     f"[Memory] Q{q_idx} utterance buffer full ({_MAX_UTTERANCES_PER_QUESTION}); "
                     f"oldest entry replaced"
                 )
-            combined = " ".join(self._question_utterances[q_idx])
 
-        # Score and extract (computed outside lock — pure CPU work on local copy)
+            combined = " ".join(self._question_utterances[q_idx])
 
         completeness = _score_completeness(combined)
         keywords = _extract_keywords(combined, 6)
 
-        # Write to context (thread-safe)
         async with context._lock:
             context.answer_completeness_scores[q_idx] = completeness
             context.covered_topics.update(keywords)
@@ -306,7 +298,8 @@ class InterviewMemoryEngine(BaseEngine):
         )
 
     async def shutdown(self) -> None:
-        self._client = None
+        """Release provider reference and mark shutdown complete."""
+        self._provider = None
         self.logger.info("[Memory] Shutdown complete")
 
     # ------------------------------------------------------------------
@@ -322,17 +315,20 @@ class InterviewMemoryEngine(BaseEngine):
         """
         Generate and store a concise summary for a completed question.
 
-        Call this from agent.py when a question transition is detected
-        (i.e. the agent starts asking the next primary question).
+        Call this when a question transition is detected.
 
-        Returns the summary string.
+        Returns
+        -------
+        str
+            Final summary string, or empty string when no utterances exist.
         """
         async with self._utterances_lock:
             utterances = list(self._question_utterances.get(question_index, []))
+
         if not utterances:
             return ""
 
-        if self._client:
+        if self._provider:
             summary = await self._summarize_with_llm(utterances, question_text.strip())
         else:
             summary = _summarize_extractive(utterances)
@@ -346,7 +342,6 @@ class InterviewMemoryEngine(BaseEngine):
             f"{summary[:80]}…"
         )
 
-        # Notify agent.py so it can push updated instructions to the LLM
         ctx_string = self.build_context_injection_string(context)
         if ctx_string and self._context_update_callback:
             try:
@@ -357,62 +352,61 @@ class InterviewMemoryEngine(BaseEngine):
         return summary
 
     async def _summarize_with_llm(self, utterances: List[str], question: str) -> str:
-        """Use gpt-4o-mini for accurate, concise answer summarization."""
+        """
+        Summarize one question's accumulated answer via the shared provider layer.
+
+        Fallback behavior
+        -----------------
+        Any provider/model failure falls back to local extractive summarization.
+        """
         full_answer = " ".join(utterances)
         if len(full_answer) > 900:
             full_answer = full_answer[:900] + "…"
 
         try:
-            response = await self._client.chat.completions.create(
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are summarizing a research interview answer. "
+                        "Write 1–2 factual sentences capturing the participant's "
+                        "key opinion, experience, or information. "
+                        "Never infer or add details not in the answer. "
+                        "Be concise."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Question: {question}\nParticipant answer: {full_answer}",
+                },
+            ]
+
+            content = await self._provider.generate_text(
+                messages=messages,
                 model=self._model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are summarizing a research interview answer. "
-                            "Write 1–2 factual sentences capturing the participant's "
-                            "key opinion, experience, or information. "
-                            "Never infer or add details not in the answer. "
-                            "Be concise."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": f"Question: {question}\nParticipant answer: {full_answer}",
-                    },
-                ],
-                temperature=0.1,
                 max_tokens=90,
+                temperature=self._temperature,
             )
-            if not response.choices:
-                self.logger.warning("[Memory] OpenAI returned empty choices — using extractive fallback")
+
+            if not content or not content.strip():
+                self.logger.warning(
+                    "[Memory] Provider returned empty summary content — using extractive fallback"
+                )
                 return _summarize_extractive(utterances)
-            content = response.choices[0].message.content
-            if content is None:
-                return _summarize_extractive(utterances)
+
             return content.strip()
+
         except Exception as exc:
-            self.logger.warning(f"[Memory] LLM summarization failed ({exc}), using extractive fallback")
+            self.logger.warning(
+                f"[Memory] LLM summarization failed ({exc}), using extractive fallback"
+            )
             return _summarize_extractive(utterances)
 
     def build_context_injection_string(self, context: InterviewContext) -> str:
         """
         Build a compact memory block to append to the LLM's session instructions.
 
-        Returns an empty string when there is no memory yet (e.g. first question).
-        The returned string is safe to concatenate with the base interview prompt.
-
-        Format (plain text, readable by the LLM):
-        ---
-        ## Live Interview Memory
-        Q1 (thorough): Participant said they use the product daily and find the
-                        onboarding confusing.
-          → [no probe needed]
-        Q2 (shallow): Participant said "not sure".
-          → Answer was brief. Probe with a specific example or reason.
-
-        Topics covered so far: onboarding, daily, confusing, feature, time
-        ---
+        Returns an empty string when there is no memory yet.
         """
         summaries: Dict[int, str] = getattr(context, "answer_summaries", {})
         completeness: Dict[int, float] = getattr(context, "answer_completeness_scores", {})
@@ -452,6 +446,7 @@ class InterviewMemoryEngine(BaseEngine):
                 lines.append(
                     "  → Moderate depth. If revisiting: ask them to elaborate on one specific point."
                 )
+
             lines.append("")
 
         if topics:
@@ -462,7 +457,7 @@ class InterviewMemoryEngine(BaseEngine):
         return "\n".join(lines)
 
     # ------------------------------------------------------------------
-    # Utilities for orchestrator / agent.py
+    # Utilities for orchestrator / runtime integration
     # ------------------------------------------------------------------
 
     def get_completeness_score(self, question_index: int, context: InterviewContext) -> float:

@@ -5,16 +5,27 @@ Runs asynchronously during the interview. Analyzes each participant utterance
 and stores results in InterviewContext so the BranchingEngine and frontend
 can react.
 
-Uses OpenAI's API (same key already in use) for accurate multilingual
-sentiment analysis. Falls back to a lightweight local heuristic if the API
-is unavailable.
+This version uses the shared provider layer for model-based sentiment analysis
+and keeps a lightweight local heuristic fallback for degraded mode.
+
+Why this file changed
+---------------------
+This engine previously created an OpenAI client directly and hardcoded model
+selection inside the feature module.
+
+That tightly coupled sentiment analysis to one vendor and made provider
+migration harder.
+
+This version:
+- keeps the same runtime behavior
+- keeps the local keyword fallback
+- routes model/provider selection through the shared LLM layer
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import time
 
 from convo_backend.analyze.engines.base import (
@@ -24,10 +35,15 @@ from convo_backend.analyze.engines.base import (
     SentimentLabel,
     SentimentResult,
 )
+from convo_backend.llm.model_config import (
+    get_sentiment_model,
+    get_sentiment_temperature,
+)
+from convo_backend.llm.provider_registry import get_sentiment_text_provider
 
 logger = logging.getLogger("convo-engine-sentiment")
 
-# Maps OpenAI response labels to our enum
+# Maps provider response labels to our enum
 _LABEL_MAP = {
     "very_positive": SentimentLabel.VERY_POSITIVE,
     "positive": SentimentLabel.POSITIVE,
@@ -56,123 +72,171 @@ class SentimentEngine(BaseEngine):
 
     def __init__(self):
         super().__init__("sentiment")
-        self._client = None
-        self._model = "gpt-4o-mini"
+        self._provider = None
+        self._model = get_sentiment_model()
+        self._temperature = get_sentiment_temperature()
         self._language = "en"
 
     async def initialize(self, context: InterviewContext) -> None:
-        """Initialize the OpenAI client for sentiment analysis."""
+        """
+        Initialize the sentiment provider.
+
+        Behavior
+        --------
+        - resolve provider from shared registry
+        - resolve model from centralized config
+        - fall back to local heuristic mode if provider init fails
+        """
+        self._language = context.participant_language or "en"
+
         try:
-            import openai
-            api_key = os.getenv("OPENAI_API_KEY")
-            if not api_key:
-                raise ValueError("OPENAI_API_KEY not set")
-            self._client = openai.AsyncOpenAI(api_key=api_key)
-            self._model = os.getenv("SENTIMENT_MODEL", "gpt-4o-mini")
-            self._language = context.participant_language
+            self._provider = get_sentiment_text_provider()
             self._initialized = True
-            self.logger.info(f"[Sentiment] Initialized with model={self._model}, language={self._language}")
-        except Exception as e:
-            self.logger.warning(f"[Sentiment] OpenAI init failed, using local fallback: {e}")
-            self._client = None
+            self.logger.info(
+                f"[Sentiment] Initialized with provider="
+                f"{getattr(self._provider, 'provider_name', 'unknown')}, "
+                f"model={self._model}, language={self._language}"
+            )
+        except Exception as exc:
+            self.logger.warning(
+                f"[Sentiment] Provider init failed, using local fallback: {exc}"
+            )
+            self._provider = None
             self._initialized = True
 
     async def process_agent_speech(self, text: str, context: InterviewContext) -> EngineResult:
-        """Agent speech doesn't need sentiment analysis — pass through."""
+        """Agent speech does not need sentiment analysis."""
         return EngineResult(engine_name=self.name, success=True, data={"skipped": True})
 
     async def process_user_speech(self, text: str, context: InterviewContext) -> EngineResult:
-        """Analyze sentiment of participant's speech."""
+        """
+        Analyze sentiment of participant speech.
+
+        Strategy
+        --------
+        - use configured LLM provider when available
+        - fall back to local heuristic mode on provider failure
+        """
         if not text or len(text.strip()) < 10:
-            return EngineResult(engine_name=self.name, success=True, data={"skipped": True, "reason": "too_short"})
+            return EngineResult(
+                engine_name=self.name,
+                success=True,
+                data={"skipped": True, "reason": "too_short"},
+            )
 
         try:
-            if self._client:
-                result = await self._analyze_with_openai(text)
+            if self._provider:
+                result = await self._analyze_with_provider(text)
+                used_fallback = False
             else:
                 result = self._analyze_local_fallback(text)
+                used_fallback = True
 
-            # Store in context
-            async with context._lock:
-                context.sentiment_history.append(result)
-                context.current_sentiment = result
+            q_idx = await self._store_result_in_context(context, result)
 
-                # Associate with current question
-                q_idx = context.current_question_index
-                if q_idx is not None:
-                    result.question_index = q_idx
-                    if q_idx not in context.question_sentiments:
-                        context.question_sentiments[q_idx] = []
-                    context.question_sentiments[q_idx].append(result)
-
-                # Update rolling overall sentiment
-                recent = context.sentiment_history[-10:]  # Last 10 utterances
-                context.overall_sentiment_score = sum(s.score for s in recent) / len(recent)
+            payload = {
+                "label": result.label.value,
+                "score": result.score,
+                "confidence": result.confidence,
+                "question_index": q_idx,
+            }
+            if used_fallback:
+                payload["used_fallback"] = True
 
             return EngineResult(
                 engine_name=self.name,
                 success=True,
-                data={
-                    "label": result.label.value,
-                    "score": result.score,
-                    "confidence": result.confidence,
-                    "question_index": q_idx,
-                },
+                data=payload,
             )
 
-        except Exception as e:
-            self.logger.warning(f"[Sentiment] OpenAI failed, falling back to local: {e}")
+        except Exception as exc:
+            self.logger.warning(
+                f"[Sentiment] Provider analysis failed, falling back to local: {exc}"
+            )
+
             try:
                 result = self._analyze_local_fallback(text)
-            except Exception as e2:
-                self.logger.error(f"[Sentiment] Local fallback also failed: {e2}")
-                return EngineResult(engine_name=self.name, success=False, error=str(e2))
+                q_idx = await self._store_result_in_context(context, result)
 
-            # Mirror the success path: store fallback result in context and return success
-            async with context._lock:
-                context.sentiment_history.append(result)
-                context.current_sentiment = result
-                q_idx = context.current_question_index
-                if q_idx is not None:
-                    result.question_index = q_idx
-                    if q_idx not in context.question_sentiments:
-                        context.question_sentiments[q_idx] = []
-                    context.question_sentiments[q_idx].append(result)
-                recent = context.sentiment_history[-10:]
-                context.overall_sentiment_score = sum(s.score for s in recent) / len(recent)
+                return EngineResult(
+                    engine_name=self.name,
+                    success=True,
+                    data={
+                        "label": result.label.value,
+                        "score": result.score,
+                        "confidence": result.confidence,
+                        "question_index": q_idx,
+                        "used_fallback": True,
+                    },
+                )
 
-            return EngineResult(
-                engine_name=self.name,
-                success=True,
-                data={
-                    "label": result.label.value,
-                    "score": result.score,
-                    "confidence": result.confidence,
-                    "question_index": q_idx,
-                    "used_fallback": True,
-                },
+            except Exception as fallback_exc:
+                self.logger.error(
+                    f"[Sentiment] Local fallback also failed: {fallback_exc}"
+                )
+                return EngineResult(
+                    engine_name=self.name,
+                    success=False,
+                    error=str(fallback_exc),
+                )
+
+    async def _store_result_in_context(
+        self,
+        context: InterviewContext,
+        result: SentimentResult,
+    ) -> int | None:
+        """
+        Store the sentiment result in InterviewContext and update rolling state.
+
+        Returns
+        -------
+        int | None
+            Current question index associated with the result.
+        """
+        async with context._lock:
+            context.sentiment_history.append(result)
+            context.current_sentiment = result
+
+            q_idx = context.current_question_index
+            if q_idx is not None:
+                result.question_index = q_idx
+                if q_idx not in context.question_sentiments:
+                    context.question_sentiments[q_idx] = []
+                context.question_sentiments[q_idx].append(result)
+
+            recent = context.sentiment_history[-10:]
+            context.overall_sentiment_score = (
+                sum(s.score for s in recent) / len(recent)
+                if recent
+                else 0.0
             )
 
-    async def _analyze_with_openai(self, text: str) -> SentimentResult:
-        """Use OpenAI API for accurate sentiment analysis."""
+        return q_idx
+
+    async def _analyze_with_provider(self, text: str) -> SentimentResult:
+        """
+        Use the shared text provider for sentiment analysis.
+
+        The provider is instructed to return JSON only. We then parse and clamp
+        the output into the engine's stable SentimentResult structure.
+        """
         system_prompt = _SENTIMENT_SYSTEM_PROMPT.format(language=self._language)
 
-        response = await self._client.chat.completions.create(
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": text},
+        ]
+
+        raw = await self._provider.generate_text(
+            messages=messages,
             model=self._model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": text},
-            ],
-            temperature=0.1,
             max_tokens=100,
-            response_format={"type": "json_object"},
+            temperature=self._temperature,
         )
 
-        if not response.choices:
-            raise ValueError("OpenAI returned empty choices (rate limit or content filter)")
-        raw = response.choices[0].message.content
-        if not raw:
-            raise ValueError("OpenAI returned empty message content")
+        if not raw or not raw.strip():
+            raise ValueError("Provider returned empty sentiment response")
+
         parsed = json.loads(raw)
 
         label = _LABEL_MAP.get(parsed.get("label", "neutral"), SentimentLabel.NEUTRAL)
@@ -189,18 +253,33 @@ class SentimentEngine(BaseEngine):
         )
 
     def _analyze_local_fallback(self, text: str) -> SentimentResult:
-        """Simple keyword-based fallback when OpenAI is unavailable."""
+        """
+        Simple keyword-based fallback when model-based sentiment is unavailable.
+        """
         text_lower = text.lower()
 
-        positive_words = {"great", "love", "excellent", "amazing", "good", "happy", "enjoy", "fantastic", "wonderful", "easy", "helpful", "satisfied", "appreciate"}
-        negative_words = {"bad", "hate", "terrible", "awful", "poor", "frustrating", "difficult", "annoying", "disappointed", "confusing", "worst", "angry", "useless"}
+        positive_words = {
+            "great", "love", "excellent", "amazing", "good", "happy", "enjoy",
+            "fantastic", "wonderful", "easy", "helpful", "satisfied", "appreciate",
+        }
+        negative_words = {
+            "bad", "hate", "terrible", "awful", "poor", "frustrating", "difficult",
+            "annoying", "disappointed", "confusing", "worst", "angry", "useless",
+        }
 
         pos_count = sum(1 for w in positive_words if w in text_lower)
         neg_count = sum(1 for w in negative_words if w in text_lower)
         total = pos_count + neg_count
 
         if total == 0:
-            return SentimentResult(label=SentimentLabel.NEUTRAL, score=0.0, confidence=0.3, utterance_text=text[:200], speaker="participant", timestamp=time.time())
+            return SentimentResult(
+                label=SentimentLabel.NEUTRAL,
+                score=0.0,
+                confidence=0.3,
+                utterance_text=text[:200],
+                speaker="participant",
+                timestamp=time.time(),
+            )
 
         score = (pos_count - neg_count) / max(total, 1)
         score = max(-1.0, min(1.0, score))
@@ -216,14 +295,21 @@ class SentimentEngine(BaseEngine):
         else:
             label = SentimentLabel.NEUTRAL
 
-        return SentimentResult(label=label, score=score, confidence=0.4, utterance_text=text[:200], speaker="participant", timestamp=time.time())
+        return SentimentResult(
+            label=label,
+            score=score,
+            confidence=0.4,
+            utterance_text=text[:200],
+            speaker="participant",
+            timestamp=time.time(),
+        )
 
     def get_question_summary(self, context: InterviewContext, question_index: int) -> dict:
-        """Get sentiment summary for a specific question. Called by frontend API."""
+        """Get sentiment summary for a specific question."""
         return context.get_question_sentiment_summary(question_index)
 
     def get_full_report(self, context: InterviewContext) -> dict:
-        """Generate a full sentiment report for the interview. Called post-interview."""
+        """Generate a full sentiment report for the interview."""
         report = {
             "overall_score": context.overall_sentiment_score,
             "total_utterances_analyzed": len(context.sentiment_history),
@@ -234,19 +320,19 @@ class SentimentEngine(BaseEngine):
         for q_idx in sorted(context.question_sentiments.keys()):
             report["per_question"][q_idx] = context.get_question_sentiment_summary(q_idx)
 
-        for s in context.sentiment_history:
+        for sentiment in context.sentiment_history:
             report["timeline"].append({
-                "timestamp": s.timestamp,
-                "label": s.label.value,
-                "score": s.score,
-                "confidence": s.confidence,
-                "question_index": s.question_index,
-                "text_preview": s.utterance_text[:80],
+                "timestamp": sentiment.timestamp,
+                "label": sentiment.label.value,
+                "score": sentiment.score,
+                "confidence": sentiment.confidence,
+                "question_index": sentiment.question_index,
+                "text_preview": sentiment.utterance_text[:80],
             })
 
         return report
 
     async def shutdown(self) -> None:
-        """Clean up resources."""
-        self._client = None
+        """Clean up provider references."""
+        self._provider = None
         self.logger.info("[Sentiment] Shutdown complete")
