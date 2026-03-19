@@ -8,11 +8,24 @@ These tests verify:
 - orchestrator setup
 - matcher setup
 - failure path when study/agent cannot be loaded
+
+Important
+---------
+These tests are intentionally provider-agnostic. They do not assume:
+- direct OpenAI client construction
+- hardcoded vendor-specific behavior
+- model selection details
+
+The session layer should only depend on:
+- orchestrator setup
+- matcher initialization
+- study/question loading
+- prompt/context construction
 """
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -25,22 +38,39 @@ class DummyMatcher:
 
 
 class FakeMemoryEngine:
-    """Minimal fake memory engine that records callback wiring."""
+    """
+    Minimal fake memory engine that records callback wiring.
+
+    The real engine exposes a synchronous setter, so this test double
+    should use a normal Mock rather than AsyncMock.
+    """
+
     def __init__(self):
-        self.set_context_update_callback = AsyncMock()
+        self.set_context_update_callback = Mock()
 
 
 class FakeBranchingEngine:
-    """Minimal fake branching engine that records callback wiring."""
+    """
+    Minimal fake branching engine that records callback wiring.
+
+    The real engine exposes a synchronous setter, so this test double
+    should use a normal Mock rather than AsyncMock.
+    """
+
     def __init__(self):
-        self.set_prompt_update_callback = AsyncMock()
+        self.set_prompt_update_callback = Mock()
 
 
 class FakeOrchestrator:
     """
     Minimal orchestrator double for initialize() tests.
-    Keeps track of registered engines and initialize() calls.
+
+    Keeps track of:
+    - registered engines
+    - initialize() calls
+    - branching engine callback wiring
     """
+
     def __init__(self):
         self.registered_engines = []
         self.initialize = AsyncMock()
@@ -121,6 +151,10 @@ async def test_initialize_uses_mock_bundle_when_mock_mode_enabled(monkeypatch) -
 
     # Matcher should still initialize
     matcher_mock.assert_awaited_once()
+
+    # Callback setters should be wired synchronously
+    memory_engine.set_context_update_callback.assert_called_once()
+    fake_orchestrator._branching_engine.set_prompt_update_callback.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -225,6 +259,9 @@ async def test_initialize_uses_supabase_path_when_mock_mode_disabled(monkeypatch
     assert session.participant_language == "en"
     assert "Real Study" in session.base_prompt
     assert "text chat" in session.base_prompt.lower()
+
+    memory_engine.set_context_update_callback.assert_called_once()
+    fake_orchestrator._branching_engine.set_prompt_update_callback.assert_called_once()
 
 
 @pytest.mark.asyncio

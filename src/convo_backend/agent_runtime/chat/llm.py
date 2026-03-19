@@ -136,7 +136,7 @@ async def generate_chat_response(
 async def generate_assistant_reply(
     instructions: str,
     messages: List[ChatMessage],
-    model: str = "gpt-4o-mini",
+    model: str | None = None,
     max_tokens: int = 300,
 ) -> str:
     """
@@ -147,6 +147,12 @@ async def generate_assistant_reply(
     session.py and existing tests currently call generate_assistant_reply(...).
     Keeping this wrapper avoids forcing a broad call-site rename during the
     first migration step.
+
+    Compatibility behavior
+    ----------------------
+    - If `model` is explicitly passed, it overrides shared config.
+    - If `model` is omitted, shared config decides, including env overrides
+      such as CHAT_INTERVIEW_MODEL.
 
     Later
     -----

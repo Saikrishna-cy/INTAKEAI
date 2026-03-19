@@ -7,6 +7,11 @@ These tests focus on deterministic interview startup:
 - mark question as asked
 - return a frontend-safe response
 - handle no-question completion path
+
+Important
+---------
+These tests are intentionally provider-agnostic.
+They validate session behavior, not any specific LLM vendor implementation.
 """
 
 from __future__ import annotations

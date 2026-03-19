@@ -255,5 +255,19 @@ def should_use_universal_matcher() -> bool:
     - the embedding provider requires the universal path.
     """
     provider = get_embedding_provider()
-    forced = _read_bool_env("USE_UNIVERSAL_MATCHER", False)
-    return forced or provider in {"openai", "hybrid"}
+    return use_universal_matcher() or provider in {"openai", "hybrid"}
+
+
+def use_universal_matcher() -> bool:
+    """
+    Whether the universal semantic matcher path should be explicitly forced.
+
+    Resolution
+    ----------
+    USE_UNIVERSAL_MATCHER=true forces the universal matcher path.
+
+    Returns
+    -------
+    bool
+    """
+    return _read_bool_env("USE_UNIVERSAL_MATCHER", False)

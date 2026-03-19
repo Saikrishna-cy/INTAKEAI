@@ -85,3 +85,5 @@ def get_translation_text_provider():
     Resolve the provider instance used for translation.
     """
     return _resolve_text_provider(get_translation_provider())
+
+
