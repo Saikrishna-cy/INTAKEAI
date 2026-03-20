@@ -14,10 +14,10 @@ class HighlightReelsStorage:
 
     Notes
     -----
-    - This layer is intentionally thin.
-    - It owns table-level CRUD and simple ordering operations.
-    - Business rules such as timestamp derivation or default-reel policy belong
-      in services, not here.
+    - This layer owns table CRUD and ordering persistence.
+    - Business rules such as timestamp derivation belong in services.
+    - Reorder uses a two-phase strategy with temporary offset indices to avoid
+      unique (highlight_reel_id, order_index) collisions mid-update.
     """
 
     def __init__(self):
@@ -28,9 +28,6 @@ class HighlightReelsStorage:
     # ------------------------------------------------------------------
 
     async def get_reel(self, reel_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Fetch one highlight reel with all clips ordered by order_index.
-        """
         reel_resp = (
             self._client
             .table("highlight_reels")
@@ -43,7 +40,7 @@ class HighlightReelsStorage:
         if not reel_resp.data:
             return None
 
-        reel = reel_resp.data[0]
+        reel = dict(reel_resp.data[0])
 
         clips_resp = (
             self._client
@@ -60,16 +57,16 @@ class HighlightReelsStorage:
 
         total_duration = 0.0
         has_duration = False
-
         for clip in clips:
             start = clip.get("video_start_time")
             end = clip.get("video_end_time")
-            if start is not None and end is not None:
-                try:
-                    total_duration += max(0.0, float(end) - float(start))
-                    has_duration = True
-                except (TypeError, ValueError):
-                    continue
+            if start is None or end is None:
+                continue
+            try:
+                total_duration += max(0.0, float(end) - float(start))
+                has_duration = True
+            except (TypeError, ValueError):
+                continue
 
         reel["total_duration"] = round(total_duration, 4) if has_duration else None
         return reel
@@ -82,9 +79,6 @@ class HighlightReelsStorage:
         study_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        List highlight reels filtered by account and optional scope.
-        """
         query = (
             self._client
             .table("highlight_reels")
@@ -104,11 +98,10 @@ class HighlightReelsStorage:
 
         resp = query.execute()
         reels = resp.data or []
-
         if not reels:
             return []
 
-        reel_ids = [reel["id"] for reel in reels]
+        reel_ids = [row["id"] for row in reels]
         clip_counts = await self._fetch_clip_counts(reel_ids)
 
         results: List[Dict[str, Any]] = []
@@ -131,9 +124,6 @@ class HighlightReelsStorage:
         study_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Create a new highlight reel.
-        """
         payload = {
             "account_id": account_id,
             "user_id": user_id,
@@ -153,7 +143,7 @@ class HighlightReelsStorage:
         if not resp.data:
             raise RuntimeError("Failed to create highlight reel")
 
-        reel = resp.data[0]
+        reel = dict(resp.data[0])
         reel["clips"] = []
         reel["clips_count"] = 0
         reel["total_duration"] = None
@@ -164,9 +154,6 @@ class HighlightReelsStorage:
         reel_id: str,
         updates: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
-        """
-        Update mutable reel fields.
-        """
         safe_updates = {
             key: value
             for key, value in updates.items()
@@ -190,9 +177,6 @@ class HighlightReelsStorage:
         return await self.get_reel(reel_id)
 
     async def delete_reel(self, reel_id: str) -> bool:
-        """
-        Delete one reel. Assumes DB cascade deletes clips if configured.
-        """
         resp = (
             self._client
             .table("highlight_reels")
@@ -200,7 +184,6 @@ class HighlightReelsStorage:
             .eq("id", reel_id)
             .execute()
         )
-
         return bool(resp.data)
 
     # ------------------------------------------------------------------
@@ -222,9 +205,6 @@ class HighlightReelsStorage:
         source_metadata: Optional[Dict[str, Any]] = None,
         order_index: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Insert a clip into a reel. If order_index is not provided, append to end.
-        """
         if order_index is None:
             order_index = await self._get_next_order_index(highlight_reel_id)
 
@@ -254,14 +234,26 @@ class HighlightReelsStorage:
 
         return resp.data[0]
 
+    async def get_clip(self, clip_id: str) -> Optional[Dict[str, Any]]:
+        resp = (
+            self._client
+            .table("highlight_clips")
+            .select("*")
+            .eq("id", clip_id)
+            .limit(1)
+            .execute()
+        )
+
+        if not resp.data:
+            return None
+
+        return resp.data[0]
+
     async def update_clip(
         self,
         clip_id: str,
         updates: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
-        """
-        Update mutable clip fields.
-        """
         safe_updates = {
             key: value
             for key, value in updates.items()
@@ -294,28 +286,7 @@ class HighlightReelsStorage:
 
         return resp.data[0]
 
-    async def get_clip(self, clip_id: str) -> Optional[Dict[str, Any]]:
-        """
-        Fetch one clip by id.
-        """
-        resp = (
-            self._client
-            .table("highlight_clips")
-            .select("*")
-            .eq("id", clip_id)
-            .limit(1)
-            .execute()
-        )
-
-        if not resp.data:
-            return None
-
-        return resp.data[0]
-
     async def delete_clip(self, clip_id: str) -> bool:
-        """
-        Delete a clip and compact remaining order indexes in the reel.
-        """
         clip = await self.get_clip(clip_id)
         if not clip:
             return False
@@ -331,8 +302,7 @@ class HighlightReelsStorage:
             .execute()
         )
 
-        deleted = bool(resp.data)
-        if not deleted:
+        if not resp.data:
             return False
 
         remaining_resp = (
@@ -362,26 +332,48 @@ class HighlightReelsStorage:
         clip_orders: List[Dict[str, int]],
     ) -> bool:
         """
-        Apply explicit clip ordering for a reel.
+        Apply explicit clip ordering for a reel using a two-phase update.
 
-        Expected clip_orders shape
-        --------------------------
-        [
-            {"clip_id": "...", "order_index": 0},
-            {"clip_id": "...", "order_index": 1},
-        ]
+        Why two-phase
+        -------------
+        If the DB enforces unique (highlight_reel_id, order_index), directly
+        swapping 0 <-> 1 can collide mid-update. To avoid that:
+
+        Phase 1:
+        - move every target clip to a temporary high offset index
+
+        Phase 2:
+        - assign the final desired order_index values
         """
         if not clip_orders:
             return True
 
+        temp_offset = 100000
+
+        # Phase 1: move everything out of the way
         for item in clip_orders:
             clip_id = item["clip_id"]
-            order_index = int(item["order_index"])
+            final_order = int(item["order_index"])
+            temporary_order = temp_offset + final_order
 
             (
                 self._client
                 .table("highlight_clips")
-                .update({"order_index": order_index})
+                .update({"order_index": temporary_order})
+                .eq("id", clip_id)
+                .eq("highlight_reel_id", highlight_reel_id)
+                .execute()
+            )
+
+        # Phase 2: apply final ordering
+        for item in clip_orders:
+            clip_id = item["clip_id"]
+            final_order = int(item["order_index"])
+
+            (
+                self._client
+                .table("highlight_clips")
+                .update({"order_index": final_order})
                 .eq("id", clip_id)
                 .eq("highlight_reel_id", highlight_reel_id)
                 .execute()
@@ -394,9 +386,6 @@ class HighlightReelsStorage:
     # ------------------------------------------------------------------
 
     async def _get_next_order_index(self, highlight_reel_id: str) -> int:
-        """
-        Return next append position for a reel.
-        """
         resp = (
             self._client
             .table("highlight_clips")
@@ -416,11 +405,7 @@ class HighlightReelsStorage:
             return 0
 
     async def _fetch_clip_counts(self, reel_ids: List[str]) -> Dict[str, int]:
-        """
-        Compute clip counts per reel.
-        """
         counts: Dict[str, int] = {reel_id: 0 for reel_id in reel_ids}
-
         if not reel_ids:
             return counts
 
