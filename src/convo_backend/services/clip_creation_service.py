@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Tuple
 
 from convo_backend.api.schemas.clips import (
@@ -13,6 +12,11 @@ from convo_backend.services.word_timestamp_service import WordTimestampService
 
 logger = logging.getLogger("convo-clip-creation-service")
 
+_MIN_CLIP_DURATION_SECONDS = 2.0
+_EXPLICIT_BOUNDS_BUFFER_SECONDS = 1.0
+_PLAYBACK_FALLBACK_WINDOW_IDLE_SECONDS = 5.0
+_PLAYBACK_FALLBACK_WINDOW_PLAYING_SECONDS = 3.0
+
 
 class ClipCreationService:
     """
@@ -23,15 +27,21 @@ class ClipCreationService:
     - inspect request/source metadata
     - fetch transcript/source context when available
     - derive best timestamps
-    - choose best timestamp strategy
+    - preserve frontend parity fallback order
     - optionally persist the resolved clip into highlight reel storage
+
+    Required fallback order
+    -----------------------
+    1. word timings
+    2. explicit clip bounds ratio mapping
+    3. full-text ratio approximation
+    4. playback-context fallback
 
     Notes
     -----
-    This first version is intentionally conservative:
-    - it supports timestamp derivation even if transcript lookup is unavailable
-    - it degrades gracefully to selection-ratio or clip-fallback strategies
-    - persistence is optional and injected through storage
+    - transcript lookup is optional and injected
+    - persistence is optional and injected
+    - service is intentionally testable without real storage dependencies
     """
 
     def __init__(
@@ -47,16 +57,9 @@ class ClipCreationService:
     async def derive_clip(self, request: CreateClipRequest) -> CreateClipResponse:
         """
         Derive clip timestamps without necessarily persisting a highlight clip.
-
-        Flow
-        ----
-        1. fetch transcript if response_id is available and transcript storage exists
-        2. attempt transcript-based timestamp resolution
-        3. fall back to selection-ratio approximation inside provided clip window
-        4. fall back to raw clip window
-        5. return normalized response
         """
         transcript_payload = await self._fetch_transcript_payload(request)
+
         resolution = await self._resolve_best_timestamps(
             request=request,
             transcript_payload=transcript_payload,
@@ -106,17 +109,26 @@ class ClipCreationService:
         clip_payload = {
             "highlight_reel_id": highlight_reel_id,
             "account_id": request.account_id,
+            "study_id": request.study_id,
+            "conversation_id": request.conversation_id,
             "selected_text": request.selected_text,
             "source_url": request.source_url,
             "source_type": request.source_type,
+            "response_id": request.response_id,
             "video_start_time": derived.resolved_video_start_time,
             "video_end_time": derived.resolved_video_end_time,
             "context_before": self._extract_context_before(request),
             "context_after": self._extract_context_after(request),
+            "selection_start": request.selection_start,
+            "selection_end": request.selection_end,
+            "full_text_length": request.full_text_length,
             "source_metadata": derived.source_metadata,
         }
 
-        created_clip = await self.highlight_reels_storage.add_clip(clip_payload)
+        created_clip = await self._add_clip_to_reel(
+            reel_id=highlight_reel_id,
+            clip_payload=clip_payload,
+        )
 
         return CreateClipResponse(
             selected_text=derived.selected_text,
@@ -137,28 +149,36 @@ class ClipCreationService:
         transcript_payload: Optional[dict],
     ) -> ClipTimestampResolution:
         """
-        Resolve timestamps using the best available strategy.
+        Resolve timestamps using the required parity order.
 
-        Priority
-        --------
-        1. exact/fuzzy word-level transcript matching
-        2. utterance-level transcript matching
-        3. selection-ratio approximation inside current clip bounds
-        4. provided clip bounds fallback
+        Order
+        -----
+        1. transcript word timings / transcript utterance fallback
+        2. explicit clip bounds ratio mapping
+        3. full-text ratio approximation
+        4. playback-context fallback
         """
         if transcript_payload:
-            resolution = await self._resolve_timestamps_from_transcript(
+            transcript_resolution = await self._resolve_timestamps_from_transcript(
                 request=request,
                 transcript_payload=transcript_payload,
             )
-            if self._is_valid_resolution(resolution):
-                return resolution
+            if self._is_valid_resolution(transcript_resolution):
+                return transcript_resolution
 
-        resolution = self._resolve_timestamps_from_selection_ratio(request)
-        if self._is_valid_resolution(resolution):
-            return resolution
+        explicit_bounds_resolution = self._resolve_timestamps_from_explicit_clip_bounds(
+            request
+        )
+        if self._is_valid_resolution(explicit_bounds_resolution):
+            return explicit_bounds_resolution
 
-        return self._resolve_timestamps_from_clip_fallback(request)
+        full_text_ratio_resolution = self._resolve_timestamps_from_full_text_ratio(
+            request
+        )
+        if self._is_valid_resolution(full_text_ratio_resolution):
+            return full_text_ratio_resolution
+
+        return self._resolve_timestamps_from_playback_context(request)
 
     async def _resolve_timestamps_from_transcript(
         self,
@@ -179,15 +199,20 @@ class ClipCreationService:
                 transcript=transcript_payload,
             )
             if word_result.get("success"):
+                start_time = self._safe_float(word_result.get("start_time"))
+                end_time = self._safe_float(word_result.get("end_time"))
+
+                # Preserve exact word timing behavior.
+                # Do NOT widen to min duration here.
                 return ClipTimestampResolution(
-                    resolved_video_start_time=word_result.get("start_time"),
-                    resolved_video_end_time=word_result.get("end_time"),
+                    resolved_video_start_time=start_time,
+                    resolved_video_end_time=end_time,
                     timestamp_source="word-level",
                     timestamp_precision="high",
-                    confidence=word_result.get("confidence"),
+                    confidence=word_result.get("confidence", 1.0),
                 )
         except Exception as exc:
-            logger.warning(f"[ClipCreation] Word-level resolution failed: {exc}")
+            logger.warning("[ClipCreation] Word-level resolution failed: %s", exc)
 
         return self._resolve_timestamps_from_utterance(
             request=request,
@@ -204,9 +229,8 @@ class ClipCreationService:
 
         Matching rule
         -------------
-        - find utterance whose text contains the selected text
-        - or where selected text contains most of the utterance
-        - return that utterance window
+        - find best overlapping utterance
+        - use utterance start/end when available
         """
         utterances = self._extract_utterances(transcript_payload)
         if not utterances:
@@ -251,7 +275,12 @@ class ClipCreationService:
             )
 
         if end_time is None or end_time < start_time:
-            end_time = start_time + 2.0
+            end_time = start_time + _MIN_CLIP_DURATION_SECONDS
+
+        start_time, end_time = self._ensure_min_duration(
+            start_time=start_time,
+            end_time=end_time,
+        )
 
         return ClipTimestampResolution(
             resolved_video_start_time=start_time,
@@ -261,30 +290,33 @@ class ClipCreationService:
             confidence=min(max(score, 0.0), 1.0),
         )
 
-    def _resolve_timestamps_from_selection_ratio(
+    def _resolve_timestamps_from_explicit_clip_bounds(
         self,
         request: CreateClipRequest,
     ) -> ClipTimestampResolution:
         """
-        Approximate timestamps by mapping text-selection offsets into the provided
-        clip window.
+        Map the text selection into explicit clip bounds and add 1s buffer.
 
-        This is only valid when all of the following are present:
-        - selection_start
-        - selection_end
-        - full_text_length
-        - video_start_time
-        - video_end_time
+        This path preserves the current explicit-bounds behavior:
+        - selection offsets mapped into provided clip window
+        - +1s buffer both sides
+        - min duration 2s
         """
-        if (
-            request.selection_start is None
-            or request.selection_end is None
-            or request.full_text_length is None
-            or request.full_text_length <= 0
-            or request.video_start_time is None
-            or request.video_end_time is None
-            or request.video_end_time < request.video_start_time
-        ):
+        if not self._has_ratio_inputs(request):
+            return ClipTimestampResolution(
+                timestamp_source="unknown",
+                timestamp_precision="unknown",
+                confidence=0.0,
+            )
+
+        if request.video_start_time is None or request.video_end_time is None:
+            return ClipTimestampResolution(
+                timestamp_source="unknown",
+                timestamp_precision="unknown",
+                confidence=0.0,
+            )
+
+        if request.video_end_time <= request.video_start_time:
             return ClipTimestampResolution(
                 timestamp_source="unknown",
                 timestamp_precision="unknown",
@@ -292,56 +324,165 @@ class ClipCreationService:
             )
 
         clip_duration = request.video_end_time - request.video_start_time
-        if clip_duration <= 0:
-            return ClipTimestampResolution(
-                timestamp_source="unknown",
-                timestamp_precision="unknown",
-                confidence=0.0,
-            )
-
-        start_ratio = min(max(request.selection_start / request.full_text_length, 0.0), 1.0)
-        end_ratio = min(max(request.selection_end / request.full_text_length, 0.0), 1.0)
+        start_ratio, end_ratio = self._compute_selection_ratios(request)
 
         resolved_start = request.video_start_time + (clip_duration * start_ratio)
         resolved_end = request.video_start_time + (clip_duration * end_ratio)
 
-        buffer_seconds = 1.0
-        resolved_start = max(request.video_start_time, resolved_start - buffer_seconds)
-        resolved_end = min(request.video_end_time, resolved_end + buffer_seconds)
+        resolved_start -= _EXPLICIT_BOUNDS_BUFFER_SECONDS
+        resolved_end += _EXPLICIT_BOUNDS_BUFFER_SECONDS
 
-        if resolved_end - resolved_start < 2.0:
-            midpoint = (resolved_start + resolved_end) / 2.0
-            resolved_start = max(request.video_start_time, midpoint - 1.0)
-            resolved_end = min(request.video_end_time, midpoint + 1.0)
+        resolved_start = max(request.video_start_time, resolved_start)
+        resolved_end = min(request.video_end_time, resolved_end)
+
+        resolved_start, resolved_end = self._ensure_min_duration(
+            start_time=resolved_start,
+            end_time=resolved_end,
+            min_duration=_MIN_CLIP_DURATION_SECONDS,
+            lower_bound=request.video_start_time,
+            upper_bound=request.video_end_time,
+        )
 
         return ClipTimestampResolution(
             resolved_video_start_time=resolved_start,
             resolved_video_end_time=resolved_end,
             timestamp_source="selection-ratio",
             timestamp_precision="medium",
-            confidence=0.55,
+            confidence=0.6,
         )
 
-    def _resolve_timestamps_from_clip_fallback(
+    def _resolve_timestamps_from_full_text_ratio(
         self,
         request: CreateClipRequest,
     ) -> ClipTimestampResolution:
         """
-        Final fallback: use provided clip bounds as-is.
+        Approximate timestamps by mapping selection offsets across the full text.
+
+        This is intentionally distinct from explicit clip-bounds mapping.
+        It applies when the request supplies full-text ratio information and
+        source metadata supplies a broader video window.
         """
-        if request.video_start_time is not None and request.video_end_time is not None:
+        if not self._has_ratio_inputs(request):
             return ClipTimestampResolution(
-                resolved_video_start_time=request.video_start_time,
-                resolved_video_end_time=request.video_end_time,
-                timestamp_source="clip-fallback",
-                timestamp_precision="low",
-                confidence=0.35,
+                timestamp_source="unknown",
+                timestamp_precision="unknown",
+                confidence=0.0,
             )
 
+        metadata = request.source_metadata.model_dump()
+
+        full_video_start = self._safe_float(
+            metadata.get("full_video_start_time", metadata.get("video_start_time"))
+        )
+        full_video_end = self._safe_float(
+            metadata.get("full_video_end_time", metadata.get("video_end_time"))
+        )
+
+        if (
+            full_video_start is None
+            or full_video_end is None
+            or full_video_end <= full_video_start
+        ):
+            return ClipTimestampResolution(
+                timestamp_source="unknown",
+                timestamp_precision="unknown",
+                confidence=0.0,
+            )
+
+        duration = full_video_end - full_video_start
+        start_ratio, end_ratio = self._compute_selection_ratios(request)
+
+        resolved_start = full_video_start + (duration * start_ratio)
+        resolved_end = full_video_start + (duration * end_ratio)
+
+        resolved_start, resolved_end = self._ensure_min_duration(
+            start_time=resolved_start,
+            end_time=resolved_end,
+            min_duration=_MIN_CLIP_DURATION_SECONDS,
+            lower_bound=full_video_start,
+            upper_bound=full_video_end,
+        )
+
         return ClipTimestampResolution(
-            timestamp_source="unknown",
-            timestamp_precision="unknown",
-            confidence=0.0,
+            resolved_video_start_time=resolved_start,
+            resolved_video_end_time=resolved_end,
+            timestamp_source="selection-ratio",
+            timestamp_precision="low",
+            confidence=0.5,
+        )
+
+    def _resolve_timestamps_from_playback_context(
+        self,
+        request: CreateClipRequest,
+    ) -> ClipTimestampResolution:
+        """
+        Final fallback based on current playback context.
+
+        Rules
+        -----
+        - if actively playing: +/- 3s
+        - otherwise: +/- 5s
+        - min duration 2s
+        """
+        metadata = request.source_metadata.model_dump()
+
+        playback_position = self._safe_float(
+            metadata.get("current_playback_time", metadata.get("playback_position"))
+        )
+        is_playing = bool(metadata.get("is_playing", False))
+
+        if playback_position is None:
+            if request.video_start_time is not None and request.video_end_time is not None:
+                start_time, end_time = self._ensure_min_duration(
+                    start_time=request.video_start_time,
+                    end_time=request.video_end_time,
+                    min_duration=_MIN_CLIP_DURATION_SECONDS,
+                )
+                return ClipTimestampResolution(
+                    resolved_video_start_time=start_time,
+                    resolved_video_end_time=end_time,
+                    timestamp_source="clip-fallback",
+                    timestamp_precision="low",
+                    confidence=0.35,
+                )
+
+            return ClipTimestampResolution(
+                timestamp_source="unknown",
+                timestamp_precision="unknown",
+                confidence=0.0,
+            )
+
+        window = (
+            _PLAYBACK_FALLBACK_WINDOW_PLAYING_SECONDS
+            if is_playing
+            else _PLAYBACK_FALLBACK_WINDOW_IDLE_SECONDS
+        )
+
+        lower_bound = self._safe_float(metadata.get("full_video_start_time"))
+        upper_bound = self._safe_float(metadata.get("full_video_end_time"))
+
+        start_time = playback_position - window
+        end_time = playback_position + window
+
+        if lower_bound is not None:
+            start_time = max(lower_bound, start_time)
+        if upper_bound is not None:
+            end_time = min(upper_bound, end_time)
+
+        start_time, end_time = self._ensure_min_duration(
+            start_time=start_time,
+            end_time=end_time,
+            min_duration=_MIN_CLIP_DURATION_SECONDS,
+            lower_bound=lower_bound,
+            upper_bound=upper_bound,
+        )
+
+        return ClipTimestampResolution(
+            resolved_video_start_time=start_time,
+            resolved_video_end_time=end_time,
+            timestamp_source="video-context",
+            timestamp_precision="low",
+            confidence=0.4,
         )
 
     async def _fetch_transcript_payload(
@@ -350,11 +491,6 @@ class ClipCreationService:
     ) -> Optional[dict]:
         """
         Fetch transcript payload using transcript storage if available.
-
-        Current lookup contract
-        -----------------------
-        - requires request.response_id
-        - requires transcript_storage to implement get_transcript_by_response_id(...)
         """
         if not request.response_id or self.transcript_storage is None:
             return None
@@ -371,7 +507,9 @@ class ClipCreationService:
             )
         except Exception as exc:
             logger.warning(
-                f"[ClipCreation] Failed to fetch transcript for response_id={request.response_id}: {exc}"
+                "[ClipCreation] Failed to fetch transcript for response_id=%s: %s",
+                request.response_id,
+                exc,
             )
             return None
 
@@ -379,28 +517,74 @@ class ClipCreationService:
         """
         Resolve the target highlight reel for persistence.
 
-        Expected storage contract
-        -------------------------
-        highlight_reels_storage.get_or_create_reel(
-            account_id=...,
-            study_id=...,
-            conversation_id=...,
-            reel_name=...,
-            reel_description=...,
-        )
+        Supported storage contracts
+        ---------------------------
+        Preferred:
+            get_or_create_reel(...)
+
+        Backward-compatible fallback:
+            list_reels(...)
+            create_reel(...)
         """
-        if not hasattr(self.highlight_reels_storage, "get_or_create_reel"):
-            raise RuntimeError(
-                "highlight_reels_storage must implement get_or_create_reel(...)"
+        storage = self.highlight_reels_storage
+        if storage is None:
+            raise RuntimeError("highlight_reels_storage is required")
+
+        actor_user_id = self._extract_actor_user_id(request)
+
+        if hasattr(storage, "get_or_create_reel"):
+            return await storage.get_or_create_reel(
+                account_id=request.account_id,
+                study_id=request.study_id,
+                conversation_id=request.conversation_id,
+                user_id=actor_user_id,
+                reel_name=request.reel_name or "My Highlight Reel",
+                reel_description=request.reel_description,
             )
 
-        return await self.highlight_reels_storage.get_or_create_reel(
-            account_id=request.account_id,
-            study_id=request.study_id,
-            conversation_id=request.conversation_id,
-            reel_name=request.reel_name or "My Highlight Reel",
-            reel_description=request.reel_description,
+        if hasattr(storage, "list_reels") and hasattr(storage, "create_reel"):
+            existing = await storage.list_reels(
+                account_id=request.account_id,
+                study_id=request.study_id,
+                created_by=actor_user_id,
+            )
+            if existing:
+                return existing[0]
+
+            payload = {
+                "account_id": request.account_id,
+                "study_id": request.study_id,
+                "conversation_id": request.conversation_id,
+                "user_id": actor_user_id,
+                "name": request.reel_name or "My Highlight Reel",
+                "description": request.reel_description,
+            }
+            return await storage.create_reel(payload)
+
+        raise RuntimeError(
+            "highlight_reels_storage must implement either get_or_create_reel(...) "
+            "or list_reels(...) + create_reel(...)"
         )
+
+    async def _add_clip_to_reel(
+        self,
+        reel_id: str,
+        clip_payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Add a clip using either modern or legacy storage signatures.
+        """
+        storage = self.highlight_reels_storage
+        if storage is None:
+            raise RuntimeError("highlight_reels_storage is required")
+
+        if hasattr(storage, "add_clip"):
+            try:
+                return await storage.add_clip(reel_id=reel_id, payload=clip_payload)
+            except TypeError:
+                return await storage.add_clip(clip_payload)
+
+        raise RuntimeError("highlight_reels_storage must implement add_clip(...)")
 
     def _build_response_metadata(
         self,
@@ -418,6 +602,9 @@ class ClipCreationService:
         metadata["full_text_length"] = request.full_text_length
         metadata["timestamp_source"] = resolution.timestamp_source
         metadata["timestamp_precision"] = resolution.timestamp_precision
+        metadata["selected_text"] = request.selected_text
+        metadata["context_before"] = self._extract_context_before(request)
+        metadata["context_after"] = self._extract_context_after(request)
 
         if request.video_start_time is not None:
             metadata["original_video_start"] = request.video_start_time
@@ -433,18 +620,20 @@ class ClipCreationService:
         return metadata
 
     def _extract_context_before(self, request: CreateClipRequest) -> Optional[str]:
-        """
-        Optional hook for future expansion.
-
-        Current request schema does not carry full text, so this returns any
-        precomputed value from metadata if present.
-        """
         value = request.source_metadata.model_dump().get("context_before")
         return str(value).strip() if value else None
 
     def _extract_context_after(self, request: CreateClipRequest) -> Optional[str]:
         value = request.source_metadata.model_dump().get("context_after")
         return str(value).strip() if value else None
+
+    def _extract_actor_user_id(self, request: CreateClipRequest) -> Optional[str]:
+        metadata = request.source_metadata.model_dump()
+        for key in ("user_id", "created_by", "owner_id", "actor_user_id"):
+            value = metadata.get(key)
+            if value:
+                return str(value)
+        return None
 
     def _extract_utterances(self, transcript_payload: dict) -> List[dict]:
         """
@@ -487,6 +676,7 @@ class ClipCreationService:
     def _detect_transcript_shape(self, transcript_payload: dict) -> str:
         if isinstance(transcript_payload.get("utterances"), list):
             return "utterances"
+
         body = transcript_payload.get("body")
         if isinstance(body, dict):
             payload = body.get("payload")
@@ -496,9 +686,87 @@ class ClipCreationService:
                     transcription.get("utterances"), list
                 ):
                     return "gladia-body-payload-transcription"
+
         if isinstance(transcript_payload.get("messages"), list):
             return "chat-messages"
+
         return "unknown"
+
+    def _has_ratio_inputs(self, request: CreateClipRequest) -> bool:
+        return (
+            request.selection_start is not None
+            and request.selection_end is not None
+            and request.full_text_length is not None
+            and request.full_text_length > 0
+        )
+
+    def _compute_selection_ratios(
+        self,
+        request: CreateClipRequest,
+    ) -> Tuple[float, float]:
+        assert request.selection_start is not None
+        assert request.selection_end is not None
+        assert request.full_text_length is not None
+        assert request.full_text_length > 0
+
+        start_ratio = min(max(request.selection_start / request.full_text_length, 0.0), 1.0)
+        end_ratio = min(max(request.selection_end / request.full_text_length, 0.0), 1.0)
+
+        if end_ratio < start_ratio:
+            start_ratio, end_ratio = end_ratio, start_ratio
+
+        return start_ratio, end_ratio
+
+    def _ensure_min_duration(
+        self,
+        start_time: float,
+        end_time: float,
+        min_duration: float = _MIN_CLIP_DURATION_SECONDS,
+        lower_bound: Optional[float] = None,
+        upper_bound: Optional[float] = None,
+    ) -> Tuple[float, float]:
+        """
+        Enforce minimum clip duration while respecting optional bounds.
+        """
+        if end_time < start_time:
+            end_time = start_time
+
+        duration = end_time - start_time
+        if duration >= min_duration:
+            return start_time, end_time
+
+        midpoint = (start_time + end_time) / 2.0
+        half = min_duration / 2.0
+        adjusted_start = midpoint - half
+        adjusted_end = midpoint + half
+
+        if lower_bound is not None and adjusted_start < lower_bound:
+            shift = lower_bound - adjusted_start
+            adjusted_start += shift
+            adjusted_end += shift
+
+        if upper_bound is not None and adjusted_end > upper_bound:
+            shift = adjusted_end - upper_bound
+            adjusted_start -= shift
+            adjusted_end -= shift
+
+        if lower_bound is not None:
+            adjusted_start = max(lower_bound, adjusted_start)
+        if upper_bound is not None:
+            adjusted_end = min(upper_bound, adjusted_end)
+
+        if adjusted_end - adjusted_start < min_duration:
+            if lower_bound is not None and upper_bound is not None:
+                available = upper_bound - lower_bound
+                if available <= 0:
+                    return start_time, end_time
+                if available < min_duration:
+                    return lower_bound, upper_bound
+
+            if adjusted_end <= adjusted_start:
+                adjusted_end = adjusted_start + min_duration
+
+        return adjusted_start, adjusted_end
 
     def _is_valid_resolution(self, resolution: ClipTimestampResolution) -> bool:
         return (

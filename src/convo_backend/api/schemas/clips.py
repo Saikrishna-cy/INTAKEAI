@@ -6,14 +6,19 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 ClipSourceType = Literal["video", "transcript", "analysis", "quote", "text"]
+
 TimestampSourceType = Literal[
     "word-level",
     "utterance-level",
     "selection-ratio",
+    "explicit-clip-bounds",
+    "full-text-ratio",
     "video-context",
+    "playback-context",
     "clip-fallback",
     "unknown",
 ]
+
 TimestampPrecisionType = Literal["high", "medium", "low", "unknown"]
 
 
@@ -21,8 +26,9 @@ class ClipSourceMetadata(BaseModel):
     """
     Flexible source metadata attached to a clip creation request/response.
 
-    This is intentionally permissive because upstream callers may include
-    transcript, participant, playback, or UI selection facts that evolve over time.
+    This model is intentionally permissive because frontend/source payloads
+    may evolve, and the backend should preserve source facts rather than reject
+    them unnecessarily.
     """
 
     participant_name: Optional[str] = None
@@ -52,6 +58,21 @@ class ClipSourceMetadata(BaseModel):
     original_video_start: Optional[float] = Field(default=None, ge=0.0)
     original_video_end: Optional[float] = Field(default=None, ge=0.0)
 
+    # Fields actually used by the backend service/tests
+    context_before: Optional[str] = None
+    context_after: Optional[str] = None
+    user_id: Optional[str] = None
+
+    current_playback_time: Optional[float] = Field(default=None, ge=0.0)
+    playback_position: Optional[float] = Field(default=None, ge=0.0)
+    is_playing: Optional[bool] = None
+
+    full_video_start_time: Optional[float] = Field(default=None, ge=0.0)
+    full_video_end_time: Optional[float] = Field(default=None, ge=0.0)
+
+    video_start_time: Optional[float] = Field(default=None, ge=0.0)
+    video_end_time: Optional[float] = Field(default=None, ge=0.0)
+
     model_config = {
         "extra": "allow",
     }
@@ -75,7 +96,9 @@ class ClipTimestampResolution(BaseModel):
             and self.resolved_video_end_time is not None
             and self.resolved_video_end_time < self.resolved_video_start_time
         ):
-            raise ValueError("resolved_video_end_time must be greater than or equal to resolved_video_start_time")
+            raise ValueError(
+                "resolved_video_end_time must be greater than or equal to resolved_video_start_time"
+            )
         return self
 
 
@@ -171,5 +194,7 @@ class CreateClipResponse(BaseModel):
             and self.resolved_video_end_time is not None
             and self.resolved_video_end_time < self.resolved_video_start_time
         ):
-            raise ValueError("resolved_video_end_time must be greater than or equal to resolved_video_start_time")
+            raise ValueError(
+                "resolved_video_end_time must be greater than or equal to resolved_video_start_time"
+            )
         return self
