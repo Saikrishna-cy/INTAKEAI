@@ -117,7 +117,14 @@ async def generate_chat_response(
         Assistant text reply.
     """
     provider = get_chat_text_provider()
-    selected_model = (model or get_chat_model()).strip()
+
+    # Treat None / empty / whitespace-only overrides as "not provided"
+    selected_model = (
+        model.strip()
+        if model is not None and model.strip()
+        else get_chat_model()
+    )
+
     temperature = get_chat_temperature()
 
     llm_messages: List[Dict[str, str]] = [

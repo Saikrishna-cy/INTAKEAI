@@ -24,7 +24,7 @@ Concrete providers implement this interface in sibling modules, for example:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class BaseTextProvider(ABC):
@@ -41,6 +41,7 @@ class BaseTextProvider(ABC):
         model: str,
         max_tokens: int,
         temperature: float = 0.3,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Generate text from a chat-style message list.
@@ -58,6 +59,11 @@ class BaseTextProvider(ABC):
 
         temperature : float, default=0.3
             Generation temperature.
+
+        response_format : dict[str, Any] | None, default=None
+            Optional structured-output hint forwarded to providers that support it.
+            Example:
+                {"type": "json_object"}
 
         Returns
         -------

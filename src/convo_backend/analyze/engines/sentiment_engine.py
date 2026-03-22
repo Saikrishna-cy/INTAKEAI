@@ -232,12 +232,25 @@ class SentimentEngine(BaseEngine):
             model=self._model,
             max_tokens=100,
             temperature=self._temperature,
+            # ✅ request structured JSON explicitly
+            response_format={"type": "json_object"},
         )
 
         if not raw or not raw.strip():
             raise ValueError("Provider returned empty sentiment response")
 
-        parsed = json.loads(raw)
+        # ✅ FIX: robust parsing
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            # attempt recovery (strip code blocks etc.)
+            cleaned = raw.strip()
+
+            if cleaned.startswith("```"):
+                cleaned = cleaned.strip("`")
+                cleaned = cleaned.replace("json", "", 1).strip()
+
+            parsed = json.loads(cleaned)
 
         label = _LABEL_MAP.get(parsed.get("label", "neutral"), SentimentLabel.NEUTRAL)
         score = max(-1.0, min(1.0, float(parsed.get("score", 0.0))))

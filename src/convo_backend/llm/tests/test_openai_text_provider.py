@@ -160,3 +160,41 @@ async def test_generate_text_raises_when_content_empty(monkeypatch) -> None:
             max_tokens=50,
             temperature=0.2,
         )
+
+
+@pytest.mark.asyncio
+async def test_generate_text_passes_response_format(monkeypatch) -> None:
+    captured = {}
+
+    class FakeCompletions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+            )
+
+    class FakeChat:
+        def __init__(self):
+            self.completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            self.chat = FakeChat()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "convo_backend.llm.providers.openai_text_provider.openai.AsyncOpenAI",
+        FakeClient,
+    )
+
+    provider = OpenAITextProvider()
+
+    await provider.generate_text(
+        messages=[{"role": "user", "content": "Hello"}],
+        model="gpt-4o-mini",
+        max_tokens=10,
+        temperature=0.2,
+        response_format={"type": "json_object"},
+    )
+
+    assert captured["response_format"] == {"type": "json_object"}

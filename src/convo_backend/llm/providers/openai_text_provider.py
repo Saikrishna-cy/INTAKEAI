@@ -43,46 +43,26 @@ class OpenAITextProvider(BaseTextProvider):
         model: str,
         max_tokens: int,
         temperature: float = 0.3,
+        response_format: dict | None = None,  # ✅ NEW
     ) -> str:
-        """
-        Generate text from a chat-style message list.
-
-        Parameters
-        ----------
-        messages : list[dict[str, str]]
-            Chat-completions style message list.
-
-        model : str
-            Model identifier.
-
-        max_tokens : int
-            Maximum completion tokens.
-
-        temperature : float, default=0.3
-            Generation temperature.
-
-        Returns
-        -------
-        str
-            Assistant text response.
-
-        Raises
-        ------
-        RuntimeError
-            If the API key is missing or the provider returns no usable text.
-        """
         api_key = os.getenv("OPENAI_API_KEY", "").strip()
         if not api_key:
             raise RuntimeError("OPENAI_API_KEY is not set")
 
         client = openai.AsyncOpenAI(api_key=api_key)
 
-        response = await client.chat.completions.create(
+        request_payload = dict(
             model=model,
             messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
         )
+
+        # ✅ NEW: structured output support
+        if response_format:
+            request_payload["response_format"] = response_format
+
+        response = await client.chat.completions.create(**request_payload)
 
         if not response.choices:
             raise RuntimeError("LLM generation returned no choices")
