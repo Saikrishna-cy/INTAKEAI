@@ -17,3 +17,18 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# Exclude manual integration tests that require external services or uninstalled dependencies
+addopts = [
+    "--ignore=tests/embeddings",
+    "--ignore=tests/test_translation_embedding_system.py",
+]
+markers = [
+    "timeout: mark test with a timeout in seconds",
+]
+filterwarnings = [
+    "ignore:The 'timeout' parameter is deprecated:DeprecationWarning",
+    "ignore:The 'verify' parameter is deprecated:DeprecationWarning",
+    "ignore:The 'proxy' parameter is deprecated:DeprecationWarning",
+]

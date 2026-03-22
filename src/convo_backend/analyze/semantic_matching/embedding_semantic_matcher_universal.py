@@ -464,3 +464,17 @@ class UniversalSemanticQuestionMatcher:
             await self.provider.close()
         self._embedding_cache.clear()
         self._initialized = False
+
+    async def add_dynamic_question(self, question_text: str, question_index: int) -> None:
+        """Register a dynamically-inserted question for embedding-based detection."""
+        if not question_text:
+            return
+        self.questions.append({"question": question_text, "_dynamic_index": question_index})
+        self.question_texts.append(question_text)
+        new_emb_np = await self._get_embedding_async(question_text)  # numpy array
+        new_emb = torch.tensor(np.array(new_emb_np)).unsqueeze(0)    # (1, hidden_dim)
+        if self.question_embeddings is None or self.question_embeddings.shape[0] == 0:
+            self.question_embeddings = new_emb
+        else:
+            self.question_embeddings = torch.cat([self.question_embeddings, new_emb], dim=0)
+        logger.debug(f"[Matcher] Registered dynamic Q{question_index}: '{question_text[:60]}'")

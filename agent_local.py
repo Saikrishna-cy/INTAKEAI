@@ -18,6 +18,14 @@ from typing import Optional
 os.environ["AGENT_ENV"] = "local"
 os.environ["LOCAL_AGENT_PRIORITY"] = "true"
 
+# Set up logging before LiveKit can intercept the root logger.
+# force=True removes any handlers LiveKit may have already attached.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    force=True,
+)
+
 # Optional: Use local embeddings during development to save API costs
 # Uncomment the following line to force local embeddings:
 # os.environ["EMBEDDING_PROVIDER"] = "local"

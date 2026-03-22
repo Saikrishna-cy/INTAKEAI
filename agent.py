@@ -4,6 +4,7 @@ import os
 import logging
 import asyncio
 import json
+import atexit
 import signal
 import threading
 import concurrent.futures
@@ -49,14 +50,74 @@ from convo_backend.analyze.engines import (
     BranchingEngine,
     InterviewMemoryEngine,
 )
-from convo_backend.storage.supabase.sentiment_storage import persist_sentiment_report
+from convo_backend.storage.supabase.sentiment_storage import persist_sentiment_report, persist_to_analysis_tables
 
 from typing import Annotated, Optional
 import asyncio
 
-load_dotenv(dotenv_path=".env.local")
+load_dotenv(dotenv_path=".env")                          # base config (.env)
+load_dotenv(dotenv_path=".env.local", override=True)     # local overrides if file exists
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)-4s %(name)s - %(message)s",
+    force=True,
+)
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
+
+# --- LLM-powered smart skip detection ----------------------------
+
+async def _llm_detect_answered_questions(
+    user_text: str,
+    upcoming: list,   # list of (q_index: int, q_text: str)
+    client,           # openai.AsyncOpenAI instance
+) -> list:
+    """Use GPT-4o-mini to identify which upcoming questions the participant already answered."""
+    if not upcoming or not client:
+        return []
+    q_lines = "\n".join(f"Q{idx}: {text}" for idx, text in upcoming)
+    try:
+        resp = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are analyzing a research interview. "
+                        "The participant just gave a response to one question. "
+                        "Identify which OTHER upcoming questions the participant ALREADY answered "
+                        "(even indirectly or briefly). "
+                        "Return ONLY valid JSON: {\"answered\": [list of question numbers]}. "
+                        "Be generous: include a question if the participant mentioned ANYTHING relevant to it, "
+                        "even briefly or indirectly. If the participant said they love a specific feature, "
+                        "that answers 'what feature do you like most?'. "
+                        "If they mentioned a colour, that answers 'what is your favourite colour?'. "
+                        "Only exclude a question if the participant said absolutely nothing related to it."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Participant's response:\n\"{user_text}\"\n\n"
+                        f"Upcoming questions:\n{q_lines}\n\n"
+                        "Which question numbers (if any) did the participant already answer? "
+                        "Return JSON: {\"answered\": [numbers]}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+            max_tokens=60,
+            response_format={"type": "json_object"},
+        )
+        raw = resp.choices[0].message.content
+        parsed = json.loads(raw)
+        logger.info(f"[SmartSkip] LLM response: answered={parsed.get('answered', [])}")
+        valid_idx = {idx for idx, _ in upcoming}
+        return [int(i) for i in parsed.get("answered", []) if int(i) in valid_idx]
+    except Exception as e:
+        logger.warning(f"[SmartSkip] LLM detection failed: {e}")
+        return []
+
 
 # --- Lightweight model warmup (non-blocking for event loop) ---
 _warmup_done = False
@@ -67,6 +128,31 @@ _warmup_lock = asyncio.Lock()
 # loop's default executor has been shut down between jobs. Using an explicit pool
 # with asyncio.wrap_future() avoids that code path entirely.
 _THREAD_POOL = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="convo-worker")
+
+def _shutdown_thread_pool() -> None:
+    """
+    Shutdown the warmup thread pool at process exit.
+    Waits up to 5 seconds for any running worker (e.g. cached model load ≈ instant).
+    If a worker is still running after the timeout (first-run HuggingFace download
+    on cold cache), we abandon it — Python kills daemon threads at interpreter exit,
+    and the brief "I/O on closed file" log noise is acceptable.
+    """
+    import threading as _threading
+    _done = _threading.Event()
+
+    def _do():
+        try:
+            _THREAD_POOL.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+        finally:
+            _done.set()
+
+    _t = _threading.Thread(target=_do, daemon=True, name="pool-shutdown")
+    _t.start()
+    _done.wait(timeout=5.0)
+
+atexit.register(_shutdown_thread_pool)
 
 async def warmup_models() -> None:
     """Preload heavy ML models once per process without blocking the event loop.
@@ -209,6 +295,12 @@ class QuestionTracker:
 # See the on_agent_speech_committed handler in the entrypoint function
 
 async def entrypoint(ctx: JobContext):
+    # NOTE: Do NOT call logging.basicConfig(force=True) here.
+    # livekit-agents installs a LogQueueHandler on the root logger before calling this
+    # entrypoint (see livekit/agents/ipc/proc_client.py:initialize_logger). That handler
+    # forwards log records over an IPC socket to the parent worker process, which writes
+    # them to stdout/stderr (visible in Render.com / deployment logs).
+    # force=True would strip that handler, silently dropping all job-subprocess logs.
     logger.info(f"connecting to room {ctx.room.name}")
     # Ensure heavy models are preloaded without blocking LiveKit's event loop
     await warmup_models()
@@ -327,7 +419,15 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     logger.info("starting multimodal agent for " + participant_id)
     
     # Use async version with cached translations to avoid runtime translation cost
-    study, questions, agent, participant_language = await fetch_study_and_questions_with_translations_async(participant_id)
+    try:
+        study, questions, agent, participant_language = await fetch_study_and_questions_with_translations_async(participant_id)
+    except Exception as _fetch_exc:
+        logger.error(f"[Startup] Failed to fetch study data for participant {participant_id}: {_fetch_exc}")
+        try:
+            await ctx.room.disconnect()
+        except Exception:
+            pass
+        return
     
     # Log concise summaries to avoid heavy log overhead on shared CPU
     try:
@@ -447,6 +547,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     orchestrator.set_data_channel_callback(_send_engine_event)
 
     _branching_engine = orchestrator.get_engine("branching")
+    _registered_dq_indices: set = set()  # Prevent duplicate embedding registration across both registration sites
     if _branching_engine and hasattr(_branching_engine, 'set_prompt_update_callback'):
         async def _on_branch_update(instruction_update: str) -> None:
             """Append branch rule instructions into the LLM's live session instructions."""
@@ -463,25 +564,41 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     else:
                         _branch_ctx_string = "\n\n---".join(blocks)
             await _push_llm_instructions()
-            # Register any new dynamic questions with the matcher
+            # Register only newly-seen dynamic questions with the matcher (dedup via _registered_dq_indices)
             if matcher is not None:
                 for dq in orchestrator.get_dynamic_questions():
                     dq_idx = dq.get("_dynamic_index")
                     dq_text = dq.get("question", "").strip()
-                    if dq_idx and dq_text and hasattr(matcher, 'add_dynamic_question'):
+                    if dq_idx and dq_text and dq_idx not in _registered_dq_indices and hasattr(matcher, 'add_dynamic_question'):
                         try:
                             result = matcher.add_dynamic_question(dq_text, dq_idx)
                             if asyncio.iscoroutine(result):
                                 await result
+                            _registered_dq_indices.add(dq_idx)  # only mark registered after success
                         except Exception as _dq_exc:
                             logger.warning(f"[Branching] Failed to register dynamic Q{dq_idx}: {_dq_exc}")
+            # Keep tracker in sync with the true question count (static + dynamic)
+            tracker.total_questions = len(questions) + len(orchestrator.get_dynamic_questions())
+            logger.debug(f"[QuestionTracker] total_questions updated to {tracker.total_questions}")
         _branching_engine.set_prompt_update_callback(_on_branch_update)
         logger.info("[Branching] Prompt-update callback wired to LLM session")
 
     # Initialize engines in background — does NOT block agent startup
     engine_init_task = asyncio.create_task(orchestrator.initialize(interview_context))
     background_tasks.append(engine_init_task)
-    logger.info("[Engines] Orchestrator initialized: SentimentEngine + BranchingEngine + InterviewMemoryEngine")
+
+    def _log_engine_init_result(task: asyncio.Task) -> None:
+        if task.cancelled():
+            logger.warning("[Engines] Orchestrator init task was cancelled — engines inactive")
+        elif task.exception():
+            logger.error(
+                f"[Engines] Orchestrator init failed: {task.exception()}",
+                exc_info=task.exception(),
+            )
+        else:
+            logger.info("[Engines] Orchestrator initialized: SentimentEngine + BranchingEngine + InterviewMemoryEngine")
+
+    engine_init_task.add_done_callback(_log_engine_init_result)
     # ──────────────────────────────────────────────────────────────────────────
 
     # Initialize matcher_future as None - will be set by background task
@@ -626,6 +743,19 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     ),
                     timeout=timeout_seconds,
                 )
+                # Register any dynamic questions that may have been added before the matcher was ready
+                for dq in orchestrator.get_dynamic_questions():
+                    dq_idx = dq.get("_dynamic_index") or dq.get("index") or dq.get("question_index")
+                    dq_text = dq.get("question", "").strip()
+                    if dq_idx and dq_text and dq_idx not in _registered_dq_indices and hasattr(matcher, "add_dynamic_question"):
+                        try:
+                            result = matcher.add_dynamic_question(dq_text, dq_idx)
+                            if asyncio.iscoroutine(result):
+                                await result
+                            _registered_dq_indices.add(dq_idx)  # only mark registered after success
+                        except Exception as _dyn_exc:
+                            logger.warning(f"[MatcherInit] Failed to register dynamic Q{dq_idx}: {_dyn_exc}")
+                logger.info("[MatcherInit] Registered pre-existing dynamic questions with matcher")
                 elapsed = time.time() - start_time
                 logger.info(f"[MatcherInit] Matcher initialization completed in {elapsed:.2f} seconds (matcher call {(_t.time()-t_matcher_start):.2f}s)")
                 return matcher
@@ -659,6 +789,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         Marks prev_q completed, finalizes its memory summary.
         Guards against double-completion with _transition_lock.
         """
+        nonlocal _skip_ctx_string
         async with _transition_lock:
             if not prev_q or prev_q == new_q or prev_q in questions_completed:
                 return
@@ -673,12 +804,43 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 async with interview_context._lock:
                     interview_context.questions_completed.add(prev_q)
 
+        # Push "do not re-ask" instruction to LLM so it never repeats a completed question
+        if prev_q <= len(questions):
+            _q_text_for_llm = questions[prev_q - 1].get('question', f'Question {prev_q}')
+        else:
+            _dq_map = {
+                dq.get('_dynamic_index'): dq.get('question', '')
+                for dq in orchestrator.get_dynamic_questions()
+            }
+            _q_text_for_llm = _dq_map.get(prev_q) or f'Question {prev_q}'
+        _completed_block = (
+            f"\n\n---\n## Already Answered — Do NOT Re-ask\n"
+            f"Q{prev_q} has been answered by the participant: \"{_q_text_for_llm[:100]}\"\n"
+            f"Do NOT ask this question again. Move to the next unanswered question.\n---"
+        )
+        async with _skip_ctx_lock:
+            _skip_ctx_string += _completed_block
+            if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
+                skip_blocks = _skip_ctx_string.split("\n\n---")
+                while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
+                    if len(skip_blocks) <= 1:
+                        _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
+                        break
+                    skip_blocks.pop(0)
+                else:
+                    _skip_ctx_string = "\n\n---".join(skip_blocks)
+        await _push_llm_instructions()
+
         _mem = orchestrator.get_engine("memory")
         if _mem is not None and interview_context:
-            _prev_q_text = (
-                questions[prev_q - 1].get('question', '')
-                if prev_q <= len(questions) else ''
-            )
+            if prev_q <= len(questions):
+                _prev_q_text = questions[prev_q - 1].get('question', '')
+            else:
+                _dq_map_mem = {
+                    dq.get('_dynamic_index'): dq.get('question', '')
+                    for dq in orchestrator.get_dynamic_questions()
+                }
+                _prev_q_text = _dq_map_mem.get(prev_q, '')
             _t = asyncio.create_task(
                 _mem.finalize_question_summary(prev_q, _prev_q_text, interview_context)
             )
@@ -951,13 +1113,23 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         async def _run_engines_on_user_speech():
             """Pass the utterance to all registered engines in order."""
             try:
-                if interview_context and current_question is not None:
+                if interview_context and _current_q_snapshot is not None:
                     async with interview_context._lock:
-                        interview_context.current_question_index = current_question
+                        interview_context.current_question_index = _current_q_snapshot
                 engine_results = await orchestrator.on_user_speech(user_text)
                 for r in engine_results:
                     if r.success and not r.data.get("skipped"):
                         logger.info(f"[Engines] {r.engine_name}: {r.data}")
+                        if r.engine_name == "sentiment":
+                            q_idx = r.data.get("question_index", "?")
+                            score = r.data.get("score", 0.0)
+                            label = r.data.get("label", "unknown")
+                            confidence = r.data.get("confidence", 0.0)
+                            fallback = " [fallback]" if r.data.get("used_fallback") else ""
+                            logger.info(
+                                f"[Sentiment] Q{q_idx} response scored: "
+                                f"{score:+.2f} ({label}, confidence={confidence:.0%}){fallback}"
+                            )
             except Exception as e:
                 logger.warning(f"[Engines] Error processing user speech: {e}")
 
@@ -977,21 +1149,25 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             """Check if user's response implicitly answers any upcoming questions."""
             nonlocal questions_answered_by_user, matcher, _skip_ctx_string
             try:
-                # Shield-based matcher_future check
+                logger.info(f"[SmartSkip] Detection task started for Q{_current_q_snapshot} utterance ({len(user_text)} chars)")
+                # Determine matcher readiness without blocking LLM detection.
+                # LLM smart skip does not use the matcher at all; only the
+                # embedding fallback needs it, so never return early here.
+                _matcher_ready = False
                 if matcher_future is not None:
                     if matcher_future.done():
-                        if matcher_future.cancelled() or matcher_future.exception():
-                            logger.debug("[SmartSkip] Matcher previously failed — skipping")
-                            return
+                        if not (matcher_future.cancelled() or matcher_future.exception()):
+                            _matcher_ready = True
+                        else:
+                            logger.info("[SmartSkip] Matcher previously failed — embedding fallback disabled")
                     else:
                         try:
                             await asyncio.wait_for(asyncio.shield(matcher_future), timeout=3.0)
+                            _matcher_ready = True
                         except (asyncio.TimeoutError, Exception):
-                            logger.debug("[SmartSkip] Matcher not ready — skipping detection")
-                            return
-
-                if matcher is None:
-                    return
+                            logger.info("[SmartSkip] Matcher not ready (timeout) — embedding fallback disabled")
+                elif matcher is not None:
+                    _matcher_ready = True
 
                 # Wait for the engine task (sentiment + branching) to complete so
                 # that any branch-skip decisions made on THIS utterance are visible
@@ -1005,119 +1181,195 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # Start from the snapshot then add any branch-skips the engine task may have just written.
                 exclude_from_detection = _exclude_snapshot | orchestrator.get_questions_to_skip()
 
-                if hasattr(matcher, 'detect_answered_questions'):
-                    from os import getenv
-                    try:
-                        smart_skip_threshold = float(getenv('SMART_SKIP_THRESHOLD', '0.55'))
-                    except Exception:
-                        smart_skip_threshold = 0.55
+                from os import getenv
 
-                    newly_answered = await matcher.detect_answered_questions(
+                # Build the list of upcoming questions (not yet asked/answered/skipped)
+                upcoming_qs = [
+                    (i + 1, questions[i].get('question', f'Question {i + 1}'))
+                    for i in range(len(questions))
+                    if (i + 1) not in exclude_from_detection
+                    and (i + 1) != _current_q_snapshot
+                ]
+
+                # Include dynamic/branching questions inserted by the orchestrator
+                _dynamic_qs = orchestrator.get_dynamic_questions() if orchestrator else []
+                for dq in _dynamic_qs:
+                    dq_idx = dq.get('_dynamic_index') or dq.get('index') or dq.get('question_index')
+                    dq_text = dq.get('question', '')
+                    if dq_idx and dq_idx not in exclude_from_detection and dq_idx != _current_q_snapshot and dq_text:
+                        upcoming_qs.append((dq_idx, dq_text))
+
+                if not upcoming_qs:
+                    logger.info("[SmartSkip] No upcoming questions to check — all already asked/skipped")
+
+                newly_answered = set()
+
+                # ── Primary: LLM detection ──────────────────────────────
+                if upcoming_qs:
+                    _sentiment_engine = orchestrator.get_engine("sentiment")
+                    _llm_client = getattr(_sentiment_engine, '_client', None) if _sentiment_engine else None
+                    if _llm_client is None:
+                        logger.info("[SmartSkip] LLM client not available — using embedding only")
+                    _llm_result = await _llm_detect_answered_questions(user_text, upcoming_qs, _llm_client)
+                    if _llm_result:
+                        newly_answered = set(_llm_result)
+                        logger.info(f"[SmartSkip] LLM detected pre-answered questions: {sorted(newly_answered)}")
+
+                # ── Fallback: embedding similarity ──────────────────────
+                if not newly_answered and _matcher_ready and matcher is not None and hasattr(matcher, 'detect_answered_questions'):
+                    try:
+                        smart_skip_threshold = float(getenv('SMART_SKIP_THRESHOLD', '0.45'))
+                    except Exception:
+                        smart_skip_threshold = 0.45
+                    _emb_result = await matcher.detect_answered_questions(
                         user_text,
                         exclude_indices=exclude_from_detection,
                         threshold=smart_skip_threshold,
                     )
+                    if _emb_result:
+                        newly_answered = set(_emb_result)
+                        newly_answered.discard(_current_q_snapshot)
+                        if newly_answered:
+                            logger.info(f"[SmartSkip] Embedding detected pre-answered questions: {sorted(newly_answered)}")
+                    if not newly_answered:
+                        logger.info(
+                            f"[SmartSkip] No pre-answered questions detected "
+                            f"(LLM + embedding, threshold={smart_skip_threshold:.2f})"
+                        )
+
+                # ── Attribute sentiment to smart-skipped questions ──────
+                if newly_answered and interview_context:
+                    import copy as _copy
+                    async with interview_context._lock:
+                        _latest = next(
+                            (s for s in reversed(interview_context.sentiment_history)
+                             if s.question_index == _current_q_snapshot),
+                            None,
+                        )
+                        if _latest is None:
+                            logger.info(
+                                f"[SmartSkip] No confirmed sentiment for Q{_current_q_snapshot} — "
+                                "skipped questions will not inherit sentiment"
+                            )
+                        if _latest is not None:
+                            for _skip_q in newly_answered:
+                                _skipped_result = _copy.copy(_latest)
+                                _skipped_result.question_index = _skip_q
+                                interview_context.sentiment_history.append(_skipped_result)
+                                if _skip_q not in interview_context.question_sentiments:
+                                    interview_context.question_sentiments[_skip_q] = []
+                                interview_context.question_sentiments[_skip_q].append(_skipped_result)
+                                logger.info(
+                                    f"[SmartSkip] Attributed sentiment "
+                                    f"{_latest.score:+.2f} ({_latest.label.value}) to skipped Q{_skip_q}"
+                                )
+
+                if newly_answered:
+                    # Discard the question that was active when the user spoke (snapshot),
+                    # NOT current_question which may have advanced.
+                    newly_answered.discard(_current_q_snapshot)
 
                     if newly_answered:
-                        newly_answered = set(newly_answered)
-                        # Discard the question that was active when the user spoke (snapshot),
-                        # NOT current_question which may have advanced.
-                        newly_answered.discard(_current_q_snapshot)
+                        questions_answered_by_user.update(newly_answered)
+                        logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
+                        logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
 
-                        if newly_answered:
-                            questions_answered_by_user.update(newly_answered)
-                            logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
-                            logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
+                        # Sync to shared context so engines and orchestrator can see them
+                        if interview_context:
+                            async with interview_context._lock:
+                                interview_context.questions_skipped_by_user.update(newly_answered)
 
-                            # Sync to shared context so engines and orchestrator can see them
-                            if interview_context:
-                                async with interview_context._lock:
-                                    interview_context.questions_skipped_by_user.update(newly_answered)
+                        # Build dynamic question text map for lookups below (indices > len(questions))
+                        _dq_text_map = {
+                            dq.get('_dynamic_index'): dq.get('question', '')
+                            for dq in (orchestrator.get_dynamic_questions() if orchestrator else [])
+                        }
 
-                            # Inject a synthetic assistant turn into the conversation history
-                            # for each skipped question. This creates an explicit "already covered"
-                            # record that the LLM cannot ignore regardless of session instructions.
-                            for q_idx in sorted(newly_answered):
-                                q_text = (
-                                    questions[q_idx - 1].get('question', f'Question {q_idx}')
-                                    if q_idx <= len(questions) else f'Question {q_idx}'
-                                )
-                                ack = (
-                                    f"The participant already addressed question {q_idx} "
-                                    f'("{q_text[:60]}") in their previous response. '
-                                    f"I have noted this and will not ask it again."
-                                )
-                                try:
-                                    if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
-                                        realtime_model.sessions[0].conversation.item.create(
-                                            llm.ChatMessage(role="assistant", content=ack)
-                                        )
-                                        logger.info(
-                                            f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
-                                            f"— backtracking prevention active"
-                                        )
-                                except Exception as _inj_exc:
-                                    logger.debug(
-                                        f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
+                        # Inject a synthetic assistant turn into the conversation history
+                        # for each skipped question. This creates an explicit "already covered"
+                        # record that the LLM cannot ignore regardless of session instructions.
+                        for q_idx in sorted(newly_answered):
+                            if q_idx <= len(questions):
+                                q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
+                            else:
+                                q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
+                            ack = (
+                                f"The participant already addressed question {q_idx} "
+                                f'("{q_text[:60]}") in their previous response. '
+                                f"I have noted this and will not ask it again."
+                            )
+                            try:
+                                if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
+                                    realtime_model.sessions[0].conversation.item.create(
+                                        llm.ChatMessage(role="assistant", content=ack)
                                     )
-
-                            # Interrupt the in-progress agent response so the LLM regenerates
-                            # with the synthetic item visible in context. Without this, the LLM
-                            # has already started generating (~1s after user speech) and the
-                            # item.create() above only affects the next turn.
-                            if multimodal_agent is not None and not cleanup_started:
-                                try:
-                                    multimodal_agent.interrupt()
-                                    await asyncio.sleep(0.05)
-                                    multimodal_agent.generate_reply(on_duplicate="cancel_existing")
                                     logger.info(
-                                        "[SmartSkip] Interrupted agent response "
-                                        "— retriggering with updated context"
+                                        f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
+                                        f"— backtracking prevention active"
                                     )
-                                except Exception as _intr_exc:
-                                    logger.debug(
-                                        f"[SmartSkip] Interrupt/retrigger failed: {_intr_exc}"
-                                    )
-
-                            # Also update session instructions (belt-and-suspenders)
-                            skip_lines = [
-                                "\n\n---",
-                                "## Smart Skip — Already Answered by Participant",
-                                "The participant already addressed the following question(s) in an earlier response.",
-                                "Do NOT ask these questions again — they have been covered:",
-                            ]
-                            for q_idx in sorted(newly_answered):
-                                q_text = (
-                                    questions[q_idx - 1].get('question', f'Question {q_idx}')
-                                    if q_idx <= len(questions) else f'Question {q_idx}'
+                            except Exception as _inj_exc:
+                                logger.debug(
+                                    f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
                                 )
-                                skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
-                            skip_lines.append("---")
-                            new_skip_block = "\n".join(skip_lines)
-                            async with _skip_ctx_lock:
-                                _skip_ctx_string += new_skip_block
-                                if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
-                                    skip_blocks = _skip_ctx_string.split("\n\n---")
-                                    while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
-                                        if len(skip_blocks) <= 1:
-                                            _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
-                                            break
-                                        skip_blocks.pop(0)
-                                    else:
-                                        _skip_ctx_string = "\n\n---".join(skip_blocks)
 
-                            await _push_llm_instructions()
+                        # Interrupt the in-progress agent response so the LLM regenerates
+                        # with the synthetic item visible in context. Without this, the LLM
+                        # has already started generating (~1s after user speech) and the
+                        # item.create() above only affects the next turn.
+                        if multimodal_agent is not None and not cleanup_started:
+                            try:
+                                multimodal_agent.interrupt()
+                                await asyncio.sleep(0.05)
+                                multimodal_agent.generate_reply(on_duplicate="cancel_existing")
+                                logger.info(
+                                    "[SmartSkip] Interrupted agent response "
+                                    "— retriggering with updated context"
+                                )
+                            except Exception as _intr_exc:
+                                logger.debug(
+                                    f"[SmartSkip] Interrupt/retrigger failed: {_intr_exc}"
+                                )
 
-                            await tracker.send_tracking_event({
-                                "type": "smart_skip_detected",
-                                "participantId": tracker.anonymous_id,
-                                "questionsAnswered": sorted(newly_answered),
-                                "totalSkipped": len(questions_answered_by_user),
-                                "timestamp": datetime.now().isoformat(),
-                            })
+                        # Also update session instructions (belt-and-suspenders)
+                        skip_lines = [
+                            "\n\n---",
+                            "## Smart Skip — Already Answered by Participant",
+                            "The participant already addressed the following question(s) in an earlier response.",
+                            "Do NOT ask these questions again — they have been covered:",
+                        ]
+                        for q_idx in sorted(newly_answered):
+                            if q_idx <= len(questions):
+                                q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
+                            else:
+                                q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
+                            skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
+                        skip_lines.append("---")
+                        new_skip_block = "\n".join(skip_lines)
+                        async with _skip_ctx_lock:
+                            _skip_ctx_string += new_skip_block
+                            if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
+                                skip_blocks = _skip_ctx_string.split("\n\n---")
+                                while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
+                                    if len(skip_blocks) <= 1:
+                                        _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
+                                        break
+                                    skip_blocks.pop(0)
+                                else:
+                                    _skip_ctx_string = "\n\n---".join(skip_blocks)
+
+                        await _push_llm_instructions()
+
+                        await tracker.send_tracking_event({
+                            "type": "smart_skip_detected",
+                            "participantId": tracker.anonymous_id,
+                            "questionsAnswered": sorted(newly_answered),
+                            "totalSkipped": len(questions_answered_by_user),
+                            "timestamp": datetime.now().isoformat(),
+                        })
 
             except Exception as e:
-                logger.warning(f"[SmartSkip] Error detecting answered questions: {e}")
+                import traceback as _tb
+                logger.warning(f"[SmartSkip] Error in detection task: {e}\n{_tb.format_exc()}")
 
         try:
             background_tasks[:] = [t for t in background_tasks if not t.done()]
@@ -1174,10 +1426,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     if current_question and current_question not in questions_completed:
                         _mem = orchestrator.get_engine("memory")
                         if _mem is not None and interview_context:
-                            _last_q_text = (
-                                questions[current_question - 1].get('question', '')
-                                if current_question <= len(questions) else ''
-                            )
+                            if current_question <= len(questions):
+                                _last_q_text = questions[current_question - 1].get('question', '')
+                            else:
+                                _dq_map_final = {
+                                    dq.get('_dynamic_index'): dq.get('question', '')
+                                    for dq in orchestrator.get_dynamic_questions()
+                                }
+                                _last_q_text = _dq_map_final.get(current_question, '')
                             logger.info(
                                 f"[Cleanup] Finalizing summary for last question Q{current_question}"
                             )
@@ -1195,6 +1451,27 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 try:
                     sentiment_report = orchestrator.get_sentiment_report()
                     if sentiment_report and sentiment_report.get("total_utterances_analyzed", 0) > 0:
+                        # ── Log overall sentiment summary to console ──────────────
+                        overall_score = sentiment_report.get("overall_score", 0.0)
+                        total_utts = sentiment_report.get("total_utterances_analyzed", 0)
+                        def _score_label(s: float) -> str:
+                            if s > 0.5: return "Very Positive"
+                            if s > 0.1: return "Positive"
+                            if s >= -0.1: return "Neutral"
+                            if s >= -0.5: return "Negative"
+                            return "Very Negative"
+                        logger.info("=" * 60)
+                        logger.info("[Sentiment] ── INTERVIEW COMPLETE — SENTIMENT SUMMARY ──")
+                        logger.info(f"[Sentiment] Overall Score : {overall_score:+.3f}  ({_score_label(overall_score)})")
+                        logger.info(f"[Sentiment] Utterances   : {total_utts}")
+                        per_q = sentiment_report.get("per_question", {})
+                        for q_idx in sorted(per_q.keys()):
+                            q_data = per_q[q_idx]
+                            avg = q_data.get("avg_score", 0.0)
+                            count = q_data.get("count", 0)
+                            logger.info(f"[Sentiment]   Q{q_idx}: {avg:+.3f} ({_score_label(avg)})  [{count} utterance(s)]")
+                        logger.info("=" * 60)
+                        # ── Persist to DB ──────────────────────────────────────────
                         from supabase import create_async_client
                         _sb = await create_async_client(
                             os.environ["SUPABASE_URL"],
@@ -1207,6 +1484,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             report=sentiment_report,
                         )
                         logger.info("[Cleanup] Sentiment report persisted to DB")
+                        await persist_to_analysis_tables(
+                            supabase=_sb,
+                            participant_response_id=participant_id,
+                            report=sentiment_report,
+                            question_id_map=question_id_map,
+                        )
+                        logger.info("[Cleanup] Analysis tables populated with sentiment")
                 except Exception as e:
                     logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
 

@@ -12,7 +12,7 @@ These tests verify:
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -27,13 +27,13 @@ class DummyMatcher:
 class FakeMemoryEngine:
     """Minimal fake memory engine that records callback wiring."""
     def __init__(self):
-        self.set_context_update_callback = AsyncMock()
+        self.set_context_update_callback = MagicMock()
 
 
 class FakeBranchingEngine:
     """Minimal fake branching engine that records callback wiring."""
     def __init__(self):
-        self.set_prompt_update_callback = AsyncMock()
+        self.set_prompt_update_callback = MagicMock()
 
 
 class FakeOrchestrator:

@@ -51,7 +51,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Build command
-CMD="python3 agent_local.py --port $PORT"
+CMD="venv/bin/python3 agent_local.py --port $PORT"
 
 if [ "$MODE" = "strict" ]; then
     CMD="$CMD --strict"

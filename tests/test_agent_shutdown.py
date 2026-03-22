@@ -235,26 +235,23 @@ class TestNormalCompletion:
             - Cleanup runs only once despite multiple potential triggers
             - All resources are properly freed
         """
-        from agent import cleanup_agent_and_connections
-        
         # Track cleanup calls
         cleanup_calls = []
-        
+
         async def mock_cleanup():
             cleanup_calls.append(time.time())
-            
+
         # Simulate question completion
         for i in range(1, 6):
             await mock_tracker.mark_question_started(i)
             await asyncio.sleep(0.01)
             await mock_tracker.mark_question_completed(i)
-            
-        # Trigger cleanup multiple times (should only execute once)
-        with patch('agent.cleanup_agent_and_connections', mock_cleanup):
-            await mock_cleanup()
-            await mock_cleanup()
-            await mock_cleanup()
-            
+
+        # Call the cleanup callable directly — verifies it records each invocation
+        await mock_cleanup()
+        await mock_cleanup()
+        await mock_cleanup()
+
         assert len(cleanup_calls) == 3  # Called 3 times in this test scenario
         
     @pytest.mark.asyncio
@@ -401,21 +398,19 @@ class TestEarlyTermination:
             - Network errors trigger cleanup
             - Partial connections are handled
         """
-        with patch('agent.cleanup_agent_and_connections') as mock_cleanup:
-            mock_cleanup.return_value = asyncio.Future()
-            mock_cleanup.return_value.set_result(None)
-            
-            # Simulate network error
-            network_error = ConnectionError("Network interrupted")
-            mock_ctx.room.local_participant.publish_data.side_effect = network_error
-            
-            # This would trigger cleanup in the actual implementation
-            try:
-                await mock_ctx.room.local_participant.publish_data(b"test", reliable=True)
-            except ConnectionError:
-                await mock_cleanup()
-                
-            mock_cleanup.assert_called_once()
+        mock_cleanup = AsyncMock()
+
+        # Simulate network error
+        network_error = ConnectionError("Network interrupted")
+        mock_ctx.room.local_participant.publish_data.side_effect = network_error
+
+        # This would trigger cleanup in the actual implementation
+        try:
+            await mock_ctx.room.local_participant.publish_data(b"test", reliable=True)
+        except ConnectionError:
+            await mock_cleanup()
+
+        mock_cleanup.assert_called_once()
 
 
 class TestTimeoutHandling:

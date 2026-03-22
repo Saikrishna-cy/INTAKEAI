@@ -101,10 +101,11 @@ class TestComplexScenarios:
                         break
                     try:
                         response = await asyncio.wait_for(
-                            response_queue.get(), 
+                            response_queue.get(),
                             timeout=0.1
                         )
                         responses_processed.append(response)
+                        await asyncio.sleep(0.05)  # Simulate per-item processing time
                     except asyncio.TimeoutError:
                         continue
             except asyncio.CancelledError:

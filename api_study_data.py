@@ -41,6 +41,19 @@ def _get_supabase() -> Client:
     return create_client(url, key)
 
 
+def score_to_label(score: float) -> str:
+    """Map a numeric sentiment score to the frontend display label."""
+    if score <= -0.6:
+        return "Very Negative"
+    if score <= -0.2:
+        return "Negative"
+    if score < 0.2:
+        return "Neutral"
+    if score < 0.6:
+        return "Positive"
+    return "Very Positive"
+
+
 # ---------------------------------------------------------------------------
 # Branching rule validation models
 # ---------------------------------------------------------------------------
@@ -188,6 +201,7 @@ async def get_participant_sentiment(participant_id: str):
     return {
         "participant_response_id": participant_id,
         "overall_score": overall_score,
+        "overall_label": score_to_label(overall_score),
         "questions": questions_out,
     }
 
@@ -200,10 +214,43 @@ async def get_study_sentiment_summary(study_id: str):
     """
     supabase = _get_supabase()
     try:
+        eligible_resp = (
+            supabase.table("studies_participant_responses")
+            .select("id, content")
+            .eq("study_id", study_id)
+            .eq("include_in_analysis", True)
+            .eq("is_complete", True)
+            .execute()
+        )
+    except Exception as e:
+        logger.error(f"DB error fetching eligible responses for study {study_id}: {e}")
+        raise HTTPException(status_code=500, detail="Database error")
+
+    eligible_rows = eligible_resp.data or []
+    eligible_response_ids = [
+        row["id"]
+        for row in eligible_rows
+        if not (
+            isinstance(row.get("content"), dict)
+            and row["content"].get("preview_mode") is True
+        )
+    ]
+
+    if not eligible_response_ids:
+        return {
+            "study_id": study_id,
+            "participant_count": 0,
+            "overall_score": 0.0,
+            "overall_label": score_to_label(0.0),
+            "questions": [],
+        }
+
+    try:
         resp = (
             supabase.table("question_sentiment_aggregates")
             .select("question_index, avg_score, dominant_label, participant_response_id")
             .eq("study_id", study_id)
+            .in_("participant_response_id", eligible_response_ids)
             .execute()
         )
     except Exception as e:
@@ -212,7 +259,13 @@ async def get_study_sentiment_summary(study_id: str):
 
     rows = resp.data or []
     if not rows:
-        return {"study_id": study_id, "participant_count": 0, "questions": []}
+        return {
+            "study_id": study_id,
+            "participant_count": 0,
+            "overall_score": 0.0,
+            "overall_label": score_to_label(0.0),
+            "questions": [],
+        }
 
     # Aggregate per question
     by_q: Dict[int, Dict[str, Any]] = defaultdict(lambda: {"scores": [], "labels": defaultdict(int), "participants": set()})
@@ -232,13 +285,20 @@ async def get_study_sentiment_summary(study_id: str):
         questions_out.append({
             "question_index": q_idx,
             "mean_score": mean_score,
+            "mean_label": score_to_label(mean_score),
             "participant_count": len(data["participants"]),
             "label_distribution": dict(data["labels"]),
         })
 
+    # Weight by actual participant-question data points, not question count
+    all_individual_scores = [score for data in by_q.values() for score in data["scores"]]
+    study_overall_score = round(sum(all_individual_scores) / len(all_individual_scores), 4) if all_individual_scores else 0.0
+
     return {
         "study_id": study_id,
         "participant_count": len(all_participants),
+        "overall_score": study_overall_score,
+        "overall_label": score_to_label(study_overall_score),
         "questions": questions_out,
     }
 
