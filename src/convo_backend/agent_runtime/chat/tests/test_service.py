@@ -287,3 +287,68 @@ async def test_start_session_rejects_empty_participant_id() -> None:
 
     with pytest.raises(ValueError):
         await service.start_session(participant_id="", language="en")
+
+
+@pytest.mark.asyncio
+async def test_start_session_replaces_existing_session_for_same_participant(monkeypatch) -> None:
+    """
+    start_session() should close and replace the previous active session for the
+    same participant so only one active session remains.
+    """
+    created_sessions = []
+
+    class FakeSession:
+        def __init__(self, session_id: str, participant_id: str, participant_language=None):
+            self.session_id = session_id
+            self.participant_id = participant_id
+            self.participant_language = participant_language
+            self.initialize = AsyncMock()
+            self.start = AsyncMock()
+            self.close = AsyncMock()
+            self.messages = []
+            self._state = ChatSessionState(
+                session_id=session_id,
+                participant_id=participant_id,
+                status="active",
+                current_question_index=1,
+                total_questions=1,
+                questions_asked=[1],
+                questions_completed=[],
+                questions_skipped=[],
+                dynamic_question_count=0,
+            )
+            self.start.return_value = ChatTurnResponse(
+                assistant_message=ChatMessage(
+                    role="assistant",
+                    content=f"Session {session_id}",
+                    timestamp=1710000000.0,
+                    meta={"type": "main_question", "question_index": 1},
+                ),
+                state=self._state,
+                interview_completed=False,
+                typing_hint_ms=900,
+            )
+            created_sessions.append(self)
+
+        def _serialize_state(self):
+            return self._state
+
+    session_ids = iter(["chat_first", "chat_second"])
+
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.service.ChatInterviewSession",
+        FakeSession,
+    )
+
+    service = ChatInterviewService()
+    monkeypatch.setattr(service, "_generate_session_id", lambda: next(session_ids))
+
+    first_result = await service.start_session(participant_id="participant_001", language="en")
+    second_result = await service.start_session(participant_id="participant_001", language="en")
+
+    assert first_result.state.session_id == "chat_first"
+    assert second_result.state.session_id == "chat_second"
+    assert created_sessions[0].close.await_count == 1
+    assert "chat_first" not in service._sessions
+    assert service._participant_sessions["participant_001"] == "chat_second"
+    assert service._sessions["chat_second"] is created_sessions[1]

@@ -224,3 +224,66 @@ async def test_start_session_accepts_none_language(monkeypatch) -> None:
     assert result == expected_response
     assert len(created_sessions) == 1
     assert created_sessions[0].participant_language is None
+
+
+@pytest.mark.asyncio
+async def test_start_session_replaces_existing_session_even_if_close_warns(monkeypatch) -> None:
+    """
+    If an existing session close fails during replacement, the new session should
+    still become the active one for the participant.
+    """
+    created_sessions = []
+
+    class FakeSession:
+        def __init__(self, session_id: str, participant_id: str, participant_language=None):
+            self.session_id = session_id
+            self.participant_id = participant_id
+            self.participant_language = participant_language
+            self.initialize = AsyncMock()
+            self.start = AsyncMock(
+                return_value=ChatTurnResponse(
+                    assistant_message=ChatMessage(
+                        role="assistant",
+                        content="Hello",
+                        timestamp=1710000000.0,
+                        meta={"type": "main_question", "question_index": 1},
+                    ),
+                    state=ChatSessionState(
+                        session_id=session_id,
+                        participant_id=participant_id,
+                        status="active",
+                        current_question_index=1,
+                        total_questions=1,
+                        questions_asked=[1],
+                        questions_completed=[],
+                        questions_skipped=[],
+                        dynamic_question_count=0,
+                    ),
+                    interview_completed=False,
+                    typing_hint_ms=900,
+                )
+            )
+            self.close = AsyncMock()
+            self.messages = []
+            created_sessions.append(self)
+
+        def _serialize_state(self):
+            raise AssertionError("Should not be called")
+
+    session_ids = iter(["chat_replace_first", "chat_replace_second"])
+
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.service.ChatInterviewSession",
+        FakeSession,
+    )
+
+    service = ChatInterviewService()
+    monkeypatch.setattr(service, "_generate_session_id", lambda: next(session_ids))
+
+    await service.start_session(participant_id="participant_001", language="en")
+    created_sessions[0].close.side_effect = RuntimeError("close failed")
+
+    await service.start_session(participant_id="participant_001", language="en")
+
+    assert service._participant_sessions["participant_001"] == "chat_replace_second"
+    assert "chat_replace_second" in service._sessions

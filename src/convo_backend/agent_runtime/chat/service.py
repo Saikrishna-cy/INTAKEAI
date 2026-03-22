@@ -41,6 +41,10 @@ class ChatInterviewService:
     _sessions : dict[str, ChatInterviewSession]
         Active runtime chat sessions keyed by session_id.
 
+    _participant_sessions : dict[str, str]
+        Active session_id keyed by participant_id so only one active session
+        exists per participant response row.
+
     _lock : asyncio.Lock
         Protects session registry mutations.
 
@@ -53,6 +57,7 @@ class ChatInterviewService:
 
     def __init__(self):
         self._sessions: Dict[str, ChatInterviewSession] = {}
+        self._participant_sessions: Dict[str, str] = {}
         self._lock = asyncio.Lock()
 
     async def start_session(
@@ -94,27 +99,52 @@ class ChatInterviewService:
         if not participant_id or not str(participant_id).strip():
             raise ValueError("participant_id must be a non-empty string")
 
-        session_id = self._generate_session_id()
-
-        session = ChatInterviewSession(
-            session_id=session_id,
-            participant_id=participant_id,
-            participant_language=language,
-        )
-
-        try:
-            # start() will initialize() internally if needed
-            initial_response = await session.start()
-        except Exception:
-            # Best effort cleanup if initialization partially succeeded
-            try:
-                await session.close()
-            except Exception:
-                pass
-            raise
-
         async with self._lock:
+            existing_session_id = self._participant_sessions.get(participant_id)
+            existing_session = (
+                self._sessions.pop(existing_session_id, None)
+                if existing_session_id
+                else None
+            )
+
+            if existing_session_id:
+                self._participant_sessions.pop(participant_id, None)
+
+            if existing_session is not None:
+                try:
+                    await existing_session.close()
+                except Exception as exc:
+                    logger.warning(
+                        "[ChatService] Failed to close existing session_id=%s for participant_id=%s: %s",
+                        existing_session_id,
+                        participant_id,
+                        exc,
+                    )
+
+            session_id = self._generate_session_id()
+            session = ChatInterviewSession(
+                session_id=session_id,
+                participant_id=participant_id,
+                participant_language=language,
+            )
+
             self._sessions[session_id] = session
+            self._participant_sessions[participant_id] = session_id
+
+            try:
+                # start() will initialize() internally if needed
+                initial_response = await session.start()
+            except Exception:
+                self._sessions.pop(session_id, None)
+                if self._participant_sessions.get(participant_id) == session_id:
+                    self._participant_sessions.pop(participant_id, None)
+
+                # Best effort cleanup if initialization partially succeeded
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                raise
 
         logger.info(
             f"[ChatService] Started session_id={session_id} for participant_id={participant_id}"
@@ -232,6 +262,9 @@ class ChatInterviewService:
 
             # Remove first so future lookups fail immediately even if close takes time
             del self._sessions[session_id]
+            participant_id = getattr(session, "participant_id", None)
+            if participant_id and self._participant_sessions.get(participant_id) == session_id:
+                del self._participant_sessions[participant_id]
 
         try:
             await session.close()

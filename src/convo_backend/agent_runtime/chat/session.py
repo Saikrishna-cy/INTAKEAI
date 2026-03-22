@@ -806,7 +806,7 @@ class ChatInterviewSession:
                 transcript_payload=payload,
                 participant_language=self.participant_language or "en",
                 status=self.status,
-                is_complete=False,
+                is_complete=self.status == "completed",
             )
         except Exception as exc:
             logger.warning(f"[ChatSession] Failed to persist transcript snapshot: {exc}")
