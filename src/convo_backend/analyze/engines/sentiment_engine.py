@@ -26,7 +26,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+from typing import Any
 
 from convo_backend.analyze.engines.base import (
     BaseEngine,
@@ -232,25 +234,13 @@ class SentimentEngine(BaseEngine):
             model=self._model,
             max_tokens=100,
             temperature=self._temperature,
-            # ✅ request structured JSON explicitly
             response_format={"type": "json_object"},
         )
 
         if not raw or not raw.strip():
             raise ValueError("Provider returned empty sentiment response")
 
-        # ✅ FIX: robust parsing
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            # attempt recovery (strip code blocks etc.)
-            cleaned = raw.strip()
-
-            if cleaned.startswith("```"):
-                cleaned = cleaned.strip("`")
-                cleaned = cleaned.replace("json", "", 1).strip()
-
-            parsed = json.loads(cleaned)
+        parsed = self._parse_sentiment_json(raw)
 
         label = _LABEL_MAP.get(parsed.get("label", "neutral"), SentimentLabel.NEUTRAL)
         score = max(-1.0, min(1.0, float(parsed.get("score", 0.0))))
@@ -264,6 +254,86 @@ class SentimentEngine(BaseEngine):
             speaker="participant",
             timestamp=time.time(),
         )
+
+    def _parse_sentiment_json(self, raw: str) -> dict[str, Any]:
+        """
+        Parse provider output into a JSON object.
+
+        Supported recovery paths
+        ------------------------
+        1. Direct JSON object
+        2. Fenced code block with optional json/JSON tag
+        3. First balanced JSON object inside surrounding prose
+        """
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            raise ValueError("Provider returned empty sentiment response")
+
+        # Path 1: direct parse
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+        # Path 2: fenced JSON block, case-insensitive language tag
+        fenced_match = re.search(
+            r"```(?:json)?\s*(\{.*?\})\s*```",
+            cleaned,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if fenced_match:
+            candidate = fenced_match.group(1).strip()
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+
+        # Path 3: extract first balanced JSON object from mixed prose
+        candidate = self._extract_first_json_object(cleaned)
+        if candidate:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+
+        raise ValueError("Provider returned unparsable sentiment JSON")
+
+    def _extract_first_json_object(self, text: str) -> str | None:
+        """
+        Extract the first balanced {...} object from arbitrary text.
+        """
+        start = text.find("{")
+        if start == -1:
+            return None
+
+        depth = 0
+        in_string = False
+        escape = False
+
+        for idx in range(start, len(text)):
+            ch = text[idx]
+
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+                continue
+
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : idx + 1]
+
+        return None
 
     def _analyze_local_fallback(self, text: str) -> SentimentResult:
         """

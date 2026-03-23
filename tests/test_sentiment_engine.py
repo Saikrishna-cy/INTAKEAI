@@ -1,23 +1,17 @@
 """
-Tests for SentimentEngine — covers OpenAI success path, fallback path, and
+Tests for SentimentEngine — covers provider success path, fallback path, and
 get_full_report() timeline schema.
 """
 
-import asyncio
-import sys
 import os
-import time
-from unittest.mock import AsyncMock, MagicMock, patch
+import sys
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.convo_backend.analyze.engines.base import (
-    InterviewContext,
-    SentimentLabel,
-    SentimentResult,
-)
+from src.convo_backend.analyze.engines.base import InterviewContext
 from src.convo_backend.analyze.engines.sentiment_engine import SentimentEngine
 
 
@@ -35,35 +29,40 @@ def _make_context(q_idx: int = 1) -> InterviewContext:
     return ctx
 
 
-def _make_openai_response(label: str = "positive", score: float = 0.7, confidence: float = 0.9):
-    """Return a minimal mock that looks like an openai ChatCompletion response."""
-    import json
-    choice = MagicMock()
-    choice.message.content = json.dumps({"label": label, "score": score, "confidence": confidence})
-    resp = MagicMock()
-    resp.choices = [choice]
-    return resp
+class FakeProvider:
+    def __init__(self, response: str | Exception):
+        self._response = response
+        self.calls = []
+
+    async def generate_text(self, **kwargs):
+        self.calls.append(kwargs)
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
 
 
 # ---------------------------------------------------------------------------
-# OpenAI success path
+# Provider success path
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_openai_success_stores_result_in_context():
+async def test_provider_success_stores_result_in_context():
     engine = SentimentEngine()
-    engine._client = AsyncMock()
-    engine._client.chat.completions.create = AsyncMock(
-        return_value=_make_openai_response("positive", 0.6, 0.85)
+    engine._provider = FakeProvider(
+        '{"label":"positive","score":0.6,"confidence":0.85}'
     )
     engine._initialized = True
     ctx = _make_context(q_idx=2)
 
-    result = await engine.process_user_speech("I really enjoyed using this product a lot", ctx)
+    result = await engine.process_user_speech(
+        "I really enjoyed using this product a lot",
+        ctx,
+    )
 
     assert result.success is True
     assert result.data["label"] == "positive"
     assert result.data["question_index"] == 2
+    assert "used_fallback" not in result.data
     assert len(ctx.sentiment_history) == 1
     assert ctx.sentiment_history[0].question_index == 2
     assert 2 in ctx.question_sentiments
@@ -71,11 +70,10 @@ async def test_openai_success_stores_result_in_context():
 
 
 @pytest.mark.asyncio
-async def test_openai_success_timeline_has_required_fields():
+async def test_provider_success_timeline_has_required_fields():
     engine = SentimentEngine()
-    engine._client = AsyncMock()
-    engine._client.chat.completions.create = AsyncMock(
-        return_value=_make_openai_response("neutral", 0.0, 0.5)
+    engine._provider = FakeProvider(
+        '{"label":"neutral","score":0.0,"confidence":0.5}'
     )
     engine._initialized = True
     ctx = _make_context(q_idx=1)
@@ -91,28 +89,89 @@ async def test_openai_success_timeline_has_required_fields():
     assert entry["confidence"] == pytest.approx(0.5, abs=0.01)
 
 
+@pytest.mark.asyncio
+async def test_provider_success_requests_structured_json():
+    engine = SentimentEngine()
+    provider = FakeProvider(
+        '{"label":"positive","score":0.6,"confidence":0.85}'
+    )
+    engine._provider = provider
+    engine._initialized = True
+    ctx = _make_context(q_idx=1)
+
+    await engine.process_user_speech(
+        "I really enjoyed using this product a lot",
+        ctx,
+    )
+
+    assert len(provider.calls) == 1
+    call = provider.calls[0]
+    assert call["response_format"] == {"type": "json_object"}
+
+
 # ---------------------------------------------------------------------------
-# Fallback path (OpenAI raises an exception)
+# Parsing robustness
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_provider_success_parses_uppercase_json_fence():
+    engine = SentimentEngine()
+    engine._provider = FakeProvider(
+        '```JSON\n{"label":"positive","score":0.4,"confidence":0.8}\n```'
+    )
+    engine._initialized = True
+    ctx = _make_context(q_idx=1)
+
+    result = await engine.process_user_speech(
+        "This was a good experience overall and I liked it",
+        ctx,
+    )
+
+    assert result.success is True
+    assert result.data["label"] == "positive"
+    assert result.data["confidence"] == pytest.approx(0.8, abs=0.01)
+    assert result.data.get("used_fallback") is not True
+
+
+@pytest.mark.asyncio
+async def test_provider_success_parses_json_with_leading_prose():
+    engine = SentimentEngine()
+    engine._provider = FakeProvider(
+        'Here is the result:\n{"label":"negative","score":-0.4,"confidence":0.7}'
+    )
+    engine._initialized = True
+    ctx = _make_context(q_idx=1)
+
+    result = await engine.process_user_speech(
+        "This experience was frustrating and confusing",
+        ctx,
+    )
+
+    assert result.success is True
+    assert result.data["label"] == "negative"
+    assert result.data["confidence"] == pytest.approx(0.7, abs=0.01)
+    assert result.data.get("used_fallback") is not True
+
+
+# ---------------------------------------------------------------------------
+# Fallback path (provider raises an exception)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_fallback_stores_result_in_context():
     engine = SentimentEngine()
-    engine._client = AsyncMock()
-    engine._client.chat.completions.create = AsyncMock(
-        side_effect=Exception("rate limit")
-    )
+    engine._provider = FakeProvider(Exception("rate limit"))
     engine._initialized = True
     ctx = _make_context(q_idx=3)
 
     result = await engine.process_user_speech(
-        "This was absolutely great, wonderful experience", ctx
+        "This was absolutely great, wonderful experience",
+        ctx,
     )
 
     assert result.success is True, "Fallback path must return success=True"
     assert result.data.get("used_fallback") is True
-    # Result must be stored in context
-    assert len(ctx.sentiment_history) == 1, "Fallback result must be appended to sentiment_history"
+    assert len(ctx.sentiment_history) == 1
     assert ctx.sentiment_history[0].question_index == 3
     assert 3 in ctx.question_sentiments
     assert len(ctx.question_sentiments[3]) == 1
@@ -121,15 +180,13 @@ async def test_fallback_stores_result_in_context():
 @pytest.mark.asyncio
 async def test_fallback_result_appears_in_timeline():
     engine = SentimentEngine()
-    engine._client = AsyncMock()
-    engine._client.chat.completions.create = AsyncMock(
-        side_effect=Exception("connection error")
-    )
+    engine._provider = FakeProvider(Exception("connection error"))
     engine._initialized = True
     ctx = _make_context(q_idx=2)
 
     await engine.process_user_speech(
-        "I love how great and wonderful everything was with this", ctx
+        "I love how great and wonderful everything was with this",
+        ctx,
     )
 
     report = engine.get_full_report(ctx)
@@ -142,40 +199,40 @@ async def test_fallback_result_appears_in_timeline():
 
 @pytest.mark.asyncio
 async def test_double_fallback_returns_failure():
-    """If both OpenAI AND local fallback fail, return success=False."""
+    """If both provider AND local fallback fail, return success=False."""
     engine = SentimentEngine()
-    engine._client = AsyncMock()
-    engine._client.chat.completions.create = AsyncMock(side_effect=Exception("openai down"))
+    engine._provider = FakeProvider(Exception("provider down"))
     engine._initialized = True
-
     ctx = _make_context()
 
-    # Patch the local fallback to also raise
     with patch.object(engine, "_analyze_local_fallback", side_effect=Exception("local failed")):
         result = await engine.process_user_speech(
-            "Some utterance that is long enough to pass the length check", ctx
+            "Some utterance that is long enough to pass the length check",
+            ctx,
         )
 
     assert result.success is False
-    assert len(ctx.sentiment_history) == 0  # Nothing should be stored
+    assert len(ctx.sentiment_history) == 0
 
 
 # ---------------------------------------------------------------------------
-# No-client path (initialized without OpenAI)
+# No-provider path
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_no_client_uses_local_fallback_and_stores():
+async def test_no_provider_uses_local_fallback_and_stores():
     engine = SentimentEngine()
-    engine._client = None  # No OpenAI client
+    engine._provider = None
     engine._initialized = True
     ctx = _make_context(q_idx=1)
 
     result = await engine.process_user_speech(
-        "I love this product, it is amazing and wonderful to use", ctx
+        "I love this product, it is amazing and wonderful to use",
+        ctx,
     )
 
     assert result.success is True
+    assert result.data.get("used_fallback") is True
     assert len(ctx.sentiment_history) == 1
     assert ctx.sentiment_history[0].question_index == 1
 
@@ -187,7 +244,7 @@ async def test_no_client_uses_local_fallback_and_stores():
 @pytest.mark.asyncio
 async def test_short_text_skipped():
     engine = SentimentEngine()
-    engine._client = None
+    engine._provider = None
     engine._initialized = True
     ctx = _make_context()
 

@@ -13,7 +13,6 @@ No real API calls should be made.
 from __future__ import annotations
 
 from typing import Any
-from types import SimpleNamespace
 
 import pytest
 
@@ -199,6 +198,68 @@ async def test_generate_assistant_reply_uses_default_model_when_env_missing(
 
     assert reply == "ok"
     assert captured["model"] == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_generate_assistant_reply_uses_default_model_when_override_is_empty_string(
+    monkeypatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeProvider:
+        async def generate_text(self, **kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.llm.get_chat_text_provider",
+        lambda: FakeProvider(),
+    )
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.llm.get_chat_temperature",
+        lambda: 0.3,
+    )
+    monkeypatch.setenv("CHAT_INTERVIEW_MODEL", "gpt-env-model")
+
+    reply = await generate_assistant_reply(
+        instructions="Test instructions",
+        messages=[],
+        model="",
+    )
+
+    assert reply == "ok"
+    assert captured["model"] == "gpt-env-model"
+
+
+@pytest.mark.asyncio
+async def test_generate_assistant_reply_uses_default_model_when_override_is_whitespace(
+    monkeypatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    class FakeProvider:
+        async def generate_text(self, **kwargs):
+            captured.update(kwargs)
+            return "ok"
+
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.llm.get_chat_text_provider",
+        lambda: FakeProvider(),
+    )
+    monkeypatch.setattr(
+        "convo_backend.agent_runtime.chat.llm.get_chat_temperature",
+        lambda: 0.3,
+    )
+    monkeypatch.setenv("CHAT_INTERVIEW_MODEL", "gpt-env-model")
+
+    reply = await generate_assistant_reply(
+        instructions="Test instructions",
+        messages=[],
+        model="   ",
+    )
+
+    assert reply == "ok"
+    assert captured["model"] == "gpt-env-model"
 
 
 @pytest.mark.asyncio
