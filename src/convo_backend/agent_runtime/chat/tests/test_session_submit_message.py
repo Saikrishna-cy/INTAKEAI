@@ -8,6 +8,11 @@ These tests focus on the main turn loop:
 - follow-up vs next-question branching
 - question completion
 - end-of-interview completion
+
+Important
+---------
+These tests are intentionally provider-agnostic.
+They validate session orchestration and state transitions, not direct SDK calls.
 """
 
 from __future__ import annotations
