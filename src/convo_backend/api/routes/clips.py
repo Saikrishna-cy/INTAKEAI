@@ -5,11 +5,21 @@ from fastapi import APIRouter, HTTPException, status
 
 from convo_backend.api.schemas.clips import CreateClipRequest, CreateClipResponse
 from convo_backend.services.clip_creation_service import ClipCreationService
+from convo_backend.storage.supabase.highlight_reels_storage import HighlightReelsStorage
 
 logger = logging.getLogger("convo-clips-routes")
 
 router = APIRouter(prefix="/clips", tags=["clips"])
-clip_service = ClipCreationService()
+_clip_service: ClipCreationService | None = None
+
+
+def _get_clip_service() -> ClipCreationService:
+    global _clip_service
+    if _clip_service is None:
+        _clip_service = ClipCreationService(
+            highlight_reels_storage=HighlightReelsStorage(),
+        )
+    return _clip_service
 
 
 @router.post("", response_model=CreateClipResponse)
@@ -23,7 +33,7 @@ async def create_clip(request: CreateClipRequest) -> CreateClipResponse:
     - return normalized response
     """
     try:
-        result = await clip_service.create_clip(request)
+        result = await _get_clip_service().create_clip(request)
         return result
 
     except ValueError as exc:
