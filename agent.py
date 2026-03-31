@@ -65,6 +65,11 @@ logging.basicConfig(
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 
+# Suppress verbose HTTP/2 debug loggers — hpack/httpcore flood the output
+# with binary frame encoding noise that buries the actual application logs.
+for _noisy_logger in ("hpack", "httpcore", "httpcore.http2", "httpx"):
+    logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
+
 # --- LLM-powered smart skip detection ----------------------------
 
 async def _llm_detect_answered_questions(
@@ -503,25 +508,36 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     orchestrator.register_engine(_memory_engine)
 
     async def _push_llm_instructions() -> None:
-        """Rebuild and push LLM session instructions: base + memory + branch + skip."""
+        """Rebuild and push LLM session instructions: base + memory + branch + skip.
+
+        Returns the combined instruction string so callers can embed it directly
+        into a response.create() call as well (belt-and-suspenders alongside
+        session_update, which only takes effect on the NEXT server-generated
+        response and may lose the race against an already-queued response.create).
+        """
         async with _skip_ctx_lock:
             combined = base_prompt + _memory_ctx_string + _branch_ctx_string + _skip_ctx_string
         try:
             if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
                 session = realtime_model.sessions[0]
+                # session_update is SYNCHRONOUS in livekit-plugins-openai 0.12.x —
+                # do NOT await it. Awaiting None raises TypeError which would be
+                # silently swallowed, masking whether the update succeeded.
                 if hasattr(session, 'session_update'):
-                    await session.session_update(instructions=combined)
+                    session.session_update(instructions=combined)
+                    logger.debug("[Instructions] Session instructions queued via session_update")
                 elif hasattr(session, 'session') and hasattr(session.session, 'update'):
-                    await session.session.update(instructions=combined)
+                    session.session.update(instructions=combined)
                 elif hasattr(session, '_session') and hasattr(session._session, 'update'):
-                    await session._session.update(instructions=combined)
+                    session._session.update(instructions=combined)
                 else:
                     logger.warning(
                         "[Instructions] No session.update method found — "
                         "mid-interview instruction updates unavailable for this SDK version"
                     )
         except Exception as _e:
-            logger.debug(f"[Instructions] Session update skipped: {_e}")
+            logger.warning(f"[Instructions] Session update failed: {_e}")
+        return combined
 
     async def _on_memory_update(context_string: str) -> None:
         """Push updated interview memory into the LLM's live session instructions."""
@@ -1259,7 +1275,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             multimodal_agent.interrupt()
                             logger.info("[SmartSkip] Agent interrupted — skip confirmed, processing context")
                         except Exception as _intr_exc:
-                            logger.debug(f"[SmartSkip] Interrupt failed: {_intr_exc}")
+                            logger.warning(f"[SmartSkip] Interrupt failed: {_intr_exc}")
 
                     # ── Attribute sentiment to smart-skipped questions ───────────
                     # Wait for the sentiment engine task NOW — the agent is already
@@ -1330,8 +1346,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                                     f"— backtracking prevention active"
                                 )
                         except Exception as _inj_exc:
-                            logger.debug(
-                                f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
+                            logger.warning(
+                                f"[SmartSkip] Could not inject synthetic history item for Q{q_idx}: {_inj_exc}"
                             )
 
                     # Update session instructions (belt-and-suspenders alongside history injection)
@@ -1361,15 +1377,30 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             else:
                                 _skip_ctx_string = "\n\n---".join(skip_blocks)
 
-                    await _push_llm_instructions()
+                    _retrigger_instructions = await _push_llm_instructions()
 
-                    # Retrigger agent reply now that context and instructions are updated
+                    # Retrigger agent reply — pass skip instructions DIRECTLY into the
+                    # response.create() call so they apply to THIS response immediately,
+                    # not just future ones.  session_update only updates the session-level
+                    # default which may arrive after the response.create on the server.
                     if multimodal_agent is not None and not cleanup_started:
                         try:
-                            multimodal_agent.generate_reply(on_duplicate="cancel_existing")
-                            logger.info("[SmartSkip] Retriggered agent reply with skip context")
+                            _rt_session = (
+                                realtime_model.sessions[0]
+                                if len(getattr(realtime_model, 'sessions', [])) > 0
+                                else None
+                            )
+                            if _rt_session is not None:
+                                _rt_session.response.create(
+                                    on_duplicate="cancel_existing",
+                                    instructions=_retrigger_instructions,
+                                )
+                                logger.info("[SmartSkip] Retriggered agent reply with skip instructions embedded in response")
+                            else:
+                                multimodal_agent.generate_reply(on_duplicate="cancel_existing")
+                                logger.info("[SmartSkip] Retriggered agent reply (no session for embedded instructions)")
                         except Exception as _intr_exc:
-                            logger.debug(f"[SmartSkip] Retrigger failed: {_intr_exc}")
+                            logger.warning(f"[SmartSkip] Retrigger failed: {_intr_exc}")
 
                     await tracker.send_tracking_event({
                         "type": "smart_skip_detected",
