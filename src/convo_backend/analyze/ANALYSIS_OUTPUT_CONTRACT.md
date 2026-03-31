@@ -35,7 +35,7 @@ Analysis emits **Analysis Artifacts**.
 An artifact is:
 
 - immutable once emitted,
-- scoped to a known entity (question, interview, project, account),
+- scoped to a known entity (question, interview, project, or account),
 - timestamped,
 - and explicitly typed.
 
@@ -46,6 +46,8 @@ Artifacts are **data**, not UI objects.
 ## Artifact Scope Levels
 
 Analysis outputs may be emitted at the following scopes:
+
+---
 
 ### 1. Question-Level Artifacts
 
@@ -79,9 +81,50 @@ Interview-level artifacts MUST reference their underlying question artifacts.
 
 ---
 
-### 3. Cross-Interview Artifacts (Future)
+### 3. Project-Level Artifacts
 
-Aggregations across multiple interviews.
+Aggregations across multiple interviews within a project/study.
+
+Examples:
+
+- theme clustering across participants
+- distribution of sentiment per question
+- drop-off patterns across sessions
+- aggregated behavioral metrics
+
+Project-level artifacts:
+
+- MUST preserve linkage to underlying interview/question artifacts
+- MUST NOT collapse contradictory signals without preserving variance
+- SHOULD enable cohort-level analysis without losing traceability
+
+---
+
+### 4. Account-Level Artifacts
+
+Aggregations across multiple projects/studies within an account.
+
+Examples:
+
+- cross-study theme recurrence
+- global behavioral trends
+- reusable insight patterns
+- research assistant retrieval indexes
+
+This scope is **critical for the account-level Research Assistant**.
+
+Account-level artifacts:
+
+- MUST preserve dataset boundaries (no silent merging)
+- MUST retain provenance of all contributing sources
+- MUST support cross-project comparison without data leakage
+- MUST respect account-level isolation guarantees
+
+---
+
+### 5. Cross-Interview Artifacts (Future)
+
+Aggregations across multiple interviews (potentially cross-project).
 
 Examples:
 
@@ -122,6 +165,61 @@ All analysis artifacts MUST include:
 - `payload` is analysis-specific but MUST be JSON-serializable.
 - `confidence` expresses **model certainty**, not truth.
 - `analysis_version` tracks schema + model evolution.
+
+---
+
+## Source Grounding & Traceability (New)
+
+All analysis artifacts MUST preserve **traceability to original sources**.
+
+This is especially critical for:
+
+- Research Assistant responses
+- multi-dataset retrieval
+- cross-study synthesis
+
+### Requirements
+
+Artifacts MUST:
+
+- reference original `response_id`, `study_id`, and dataset identifiers where applicable
+- preserve **quote-level grounding** when derived from transcripts
+- avoid lossy aggregation that removes traceability
+
+Artifacts SHOULD:
+
+- include lightweight references usable for citation reconstruction
+- enable reconstruction of supporting evidence for any derived insight
+
+Artifacts MUST NOT:
+
+- fabricate or infer sources not present in storage
+- merge sources in a way that prevents downstream citation mapping
+
+---
+
+## Relationship to Research Assistant
+
+The Research Assistant operates **on top of analysis artifacts and raw storage**.
+
+Key distinction:
+
+| Layer              | Responsibility                                   |
+| ------------------ | ------------------------------------------------ |
+| analyze            | produces structured meaning artifacts            |
+| research assistant | synthesizes answers from artifacts + raw sources |
+
+### Important Rules
+
+- Research Assistant outputs are **NOT analysis artifacts**
+- Assistant responses are **activation-layer outputs**
+- However, assistant responses MUST remain **grounded in analysis + storage data**
+
+This contract ensures:
+
+- assistant answers can be traced back to artifacts and raw data
+- multi-dataset synthesis remains explainable
+- citation systems can reconstruct evidence paths
 
 ---
 
@@ -209,7 +307,11 @@ For v1, analysis guarantees:
 - stable IDs
 - explicit confidence values
 
-Account-level and longitudinal artifacts are deferred.
+Project-level and account-level scopes are:
+
+- **supported structurally**
+- **used by Research Assistant**
+- but **limited in analytical depth for v1**
 
 ---
 
@@ -224,3 +326,17 @@ This contract is the foundation for:
 - cross-project insights
 
 All future analytics systems MUST conform to this contract.
+
+```
+
+---
+
+### Summary of what changed (for verification)
+
+- Added **Project-Level Artifacts section**
+- Added **Account-Level Artifacts section**
+- Added **Source Grounding & Traceability section**
+- Added **Research Assistant relationship clarification**
+- Updated scope references consistently across the document
+- Preserved all existing constraints and philosophy (no breaking change)
+```

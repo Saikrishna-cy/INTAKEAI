@@ -7,6 +7,19 @@ from convo_backend.services.clip_creation_service import ClipCreationService
 
 
 class FakeTranscriptStorage:
+    """
+    Minimal transcript storage test double.
+
+    Notes
+    -----
+    This fake supports the current preferred contract:
+        get_transcript_by_response_id(response_id)
+
+    It also records calls so tests can verify that transcript lookup remains
+    response_id-driven even when richer multi-dataset citation metadata is
+    present in the clip request.
+    """
+
     def __init__(self, payload=None, should_raise: bool = False):
         self.payload = payload
         self.should_raise = should_raise
@@ -20,6 +33,15 @@ class FakeTranscriptStorage:
 
 
 class FakeHighlightReelsStorage:
+    """
+    Minimal highlight reel storage test double.
+
+    The fake records all persistence calls so tests can verify:
+    - reel resolution behavior
+    - add_clip payload contents
+    - preservation of richer citation/source metadata
+    """
+
     def __init__(self):
         self.get_or_create_calls = []
         self.list_reels_calls = []
@@ -47,10 +69,15 @@ def _make_request(**overrides) -> CreateClipRequest:
     """
     Build a representative clip request.
 
-    Important:
+    Important
+    ---------
     source_metadata must be a plain dict (or actual ClipSourceMetadata model),
     not a dummy helper object, because CreateClipRequest validates it through
     Pydantic before the service is called.
+
+    The base payload now includes optional Research Assistant-compatible fields
+    only when a test explicitly supplies them through overrides, so legacy and
+    new paths can both be exercised cleanly.
     """
     base = {
         "account_id": "account_001",
@@ -408,3 +435,143 @@ async def test_derive_clip_response_metadata_contains_persistence_fields() -> No
     assert metadata["context_after"] == "right context"
     assert "timestamp_source" in metadata
     assert "timestamp_precision" in metadata
+
+
+@pytest.mark.asyncio
+async def test_derive_clip_preserves_multi_dataset_metadata_in_output_metadata() -> None:
+    """
+    Richer Research Assistant citation metadata should survive normalization in
+    derive_clip() so downstream /clips and playback consumers do not lose
+    provenance across datasets/projects.
+    """
+    service = ClipCreationService(transcript_storage=FakeTranscriptStorage(payload=None))
+
+    request = _make_request(
+        response_id=None,
+        video_start_time=None,
+        video_end_time=None,
+        selection_start=None,
+        selection_end=None,
+        full_text_length=None,
+        source_metadata={
+            "current_playback_time": 25.0,
+            "is_playing": False,
+            "context_before": "left context",
+            "context_after": "right context",
+            "dataset_id": "dataset_001",
+            "project_id": "project_001",
+            "dataset_title": "Checkout Interviews",
+            "source_label": "Study: Checkout Interviews",
+            "source_rank": 3,
+            "retrieval_score": 0.91,
+            "citation_id": 17,
+        },
+    )
+
+    result = await service.derive_clip(request)
+
+    metadata = result.source_metadata
+    assert metadata["dataset_id"] == "dataset_001"
+    assert metadata["project_id"] == "project_001"
+    assert metadata["dataset_title"] == "Checkout Interviews"
+    assert metadata["source_label"] == "Study: Checkout Interviews"
+    assert metadata["source_rank"] == 3
+    assert metadata["retrieval_score"] == 0.91
+    assert metadata["citation_id"] == 17
+    # Backward-compatible alignment for older consumers.
+    assert metadata["study_title"] == "Checkout Interviews"
+
+
+@pytest.mark.asyncio
+async def test_create_clip_persistence_payload_includes_dataset_and_project_metadata() -> None:
+    """
+    When a clip is persisted, the richer multi-dataset source metadata should be
+    carried into the persisted source_metadata payload unchanged.
+    """
+    storage = FakeHighlightReelsStorage()
+    service = ClipCreationService(
+        transcript_storage=FakeTranscriptStorage(payload=None),
+        highlight_reels_storage=storage,
+    )
+
+    request = _make_request(
+        create_highlight_clip=True,
+        response_id=None,
+        video_start_time=None,
+        video_end_time=None,
+        selection_start=None,
+        selection_end=None,
+        full_text_length=None,
+        source_metadata={
+            "current_playback_time": 40.0,
+            "is_playing": True,
+            "full_video_start_time": 0.0,
+            "full_video_end_time": 120.0,
+            "dataset_id": "dataset_777",
+            "project_id": "project_888",
+            "dataset_title": "Cross-Study Synthesis",
+            "source_label": "Dataset 777",
+            "source_rank": 1,
+            "retrieval_score": 0.98,
+            "citation_id": 4,
+            "context_before": "before text",
+            "context_after": "after text",
+        },
+    )
+
+    result = await service.create_clip(request)
+
+    assert result.created is True
+    assert len(storage.add_clip_calls) == 1
+
+    add_call = storage.add_clip_calls[0]
+    clip_payload = add_call["kwargs"]["payload"]
+    persisted_metadata = clip_payload["source_metadata"]
+
+    assert persisted_metadata["dataset_id"] == "dataset_777"
+    assert persisted_metadata["project_id"] == "project_888"
+    assert persisted_metadata["dataset_title"] == "Cross-Study Synthesis"
+    assert persisted_metadata["source_label"] == "Dataset 777"
+    assert persisted_metadata["source_rank"] == 1
+    assert persisted_metadata["retrieval_score"] == 0.98
+    assert persisted_metadata["citation_id"] == 4
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_still_works_with_multi_study_citation_origin() -> None:
+    """
+    Transcript lookup should remain response_id-driven even when the citation
+    metadata contains dataset/project provenance from a multi-dataset assistant
+    answer.
+    """
+    transcript = {
+        "utterances": [
+            {
+                "words": [
+                    {"word": "love", "start": 2.0, "end": 2.2},
+                    {"word": "this", "start": 2.2, "end": 2.4},
+                    {"word": "product", "start": 2.4, "end": 2.8},
+                ]
+            }
+        ]
+    }
+    transcript_storage = FakeTranscriptStorage(payload=transcript)
+    service = ClipCreationService(transcript_storage=transcript_storage)
+
+    request = _make_request(
+        response_id="response_multi_001",
+        source_metadata={
+            "dataset_id": "dataset_multi_001",
+            "project_id": "project_multi_001",
+            "dataset_title": "Merged Studies",
+            "source_label": "Merged Studies / Response",
+            "citation_id": 22,
+        },
+    )
+
+    result = await service.derive_clip(request)
+
+    assert transcript_storage.calls == ["response_multi_001"]
+    assert result.timestamp_source == "word-level"
+    assert result.resolved_video_start_time == 2.0
+    assert result.resolved_video_end_time == 2.8

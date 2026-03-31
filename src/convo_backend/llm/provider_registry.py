@@ -13,6 +13,7 @@ Current scope
 - interview memory summarization
 - sentiment analysis
 - question translation
+- research assistant text generation (currently reuses chat provider)
 
 Design notes
 ------------
@@ -87,3 +88,24 @@ def get_translation_text_provider():
     return _resolve_text_provider(get_translation_provider())
 
 
+def get_text_provider():
+    """
+    Backward-compatible generic text provider accessor.
+
+    Why this exists
+    ---------------
+    Some feature services, such as the Research Assistant orchestration layer,
+    need a generic text-generation provider but do not map cleanly onto one of
+    the older capability-specific accessor names.
+
+    Current behavior
+    ----------------
+    This reuses the chat text provider because that is the closest existing
+    shared capability for grounded answer generation.
+
+    Future evolution
+    ----------------
+    If Research Assistant gets its own provider configuration in model_config.py,
+    this function can be updated centrally without changing feature modules.
+    """
+    return get_chat_text_provider()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -42,6 +43,19 @@ class ClipCreationService:
     - transcript lookup is optional and injected
     - persistence is optional and injected
     - service is intentionally testable without real storage dependencies
+
+    Multi-dataset compatibility
+    ---------------------------
+    This service now preserves richer Research Assistant citation metadata
+    additively, including fields such as:
+    - dataset_id
+    - project_id
+    - dataset_title
+    - source_label
+    - source_rank
+    - retrieval_score
+
+    The timestamp resolution flow is intentionally unchanged.
     """
 
     def __init__(
@@ -90,6 +104,12 @@ class ClipCreationService:
         --------------------
         - if create_highlight_clip is False, behaves like derive_clip()
         - if create_highlight_clip is True, requires highlight_reels_storage
+
+        Notes
+        -----
+        The persistence flow intentionally does not redesign existing behavior.
+        It now preserves richer source metadata from Research Assistant citations
+        so multi-dataset provenance is not lost when a clip is persisted.
         """
         derived = await self.derive_clip(request)
 
@@ -122,6 +142,9 @@ class ClipCreationService:
             "selection_start": request.selection_start,
             "selection_end": request.selection_end,
             "full_text_length": request.full_text_length,
+            # Preserve the richer normalized metadata exactly as returned by
+            # derive_clip() so downstream replay / UI / audit flows receive the
+            # same grounded source facts.
             "source_metadata": derived.source_metadata,
         }
 
@@ -491,6 +514,28 @@ class ClipCreationService:
     ) -> Optional[dict]:
         """
         Fetch transcript payload using transcript storage if available.
+
+        Multi-dataset note
+        ------------------
+        Research Assistant citations may come from many datasets/studies, but
+        transcript resolution here should continue to work as long as a valid
+        response_id is supplied. This method remains response-centric by design.
+
+        Supported lookup contracts
+        --------------------------
+        Preferred:
+            get_transcript_by_response_id(response_id)
+
+        Optional compatible contract:
+            get_transcript_by_response_id(response_id, study_id=...)
+
+        Important safety behavior
+        -------------------------
+        We do NOT use a broad try/except TypeError fallback here anymore,
+        because that could hide real bugs raised inside the storage method.
+
+        Instead, we inspect the callable signature first and only pass study_id
+        when the storage adapter explicitly appears to support it.
         """
         if not request.response_id or self.transcript_storage is None:
             return None
@@ -502,9 +547,12 @@ class ClipCreationService:
             return None
 
         try:
-            return await self.transcript_storage.get_transcript_by_response_id(
-                request.response_id
-            )
+            getter = self.transcript_storage.get_transcript_by_response_id
+
+            if self._transcript_lookup_supports_study_id(getter):
+                return await getter(request.response_id, study_id=request.study_id)
+
+            return await getter(request.response_id)
         except Exception as exc:
             logger.warning(
                 "[ClipCreation] Failed to fetch transcript for response_id=%s: %s",
@@ -525,6 +573,12 @@ class ClipCreationService:
         Backward-compatible fallback:
             list_reels(...)
             create_reel(...)
+
+        Notes
+        -----
+        This flow preserves current behavior. It also remains tolerant of richer
+        multi-dataset metadata carried in request.source_metadata, but the reel
+        scope itself is still defined by the existing request-level fields.
         """
         storage = self.highlight_reels_storage
         if storage is None:
@@ -594,8 +648,17 @@ class ClipCreationService:
     ) -> Dict[str, Any]:
         """
         Build normalized metadata returned with the resolved clip.
+
+        Multi-dataset compatibility
+        ---------------------------
+        This method preserves richer Research Assistant source metadata additively.
+        Any incoming fields already present in request.source_metadata are kept,
+        and key normalized fields are stamped explicitly so downstream clip /
+        playback / persistence consumers have stable access to them.
         """
         metadata = dict(request.source_metadata.model_dump())
+
+        # Core existing normalized fields.
         metadata["response_id"] = request.response_id or metadata.get("response_id")
         metadata["selection_start"] = request.selection_start
         metadata["selection_end"] = request.selection_end
@@ -610,6 +673,25 @@ class ClipCreationService:
             metadata["original_video_start"] = request.video_start_time
         if request.video_end_time is not None:
             metadata["original_video_end"] = request.video_end_time
+
+        # Preserve/normalize richer multi-dataset citation fields.
+        metadata["dataset_id"] = metadata.get("dataset_id")
+        metadata["project_id"] = metadata.get("project_id")
+        metadata["dataset_title"] = metadata.get(
+            "dataset_title",
+            metadata.get("study_title"),
+        )
+        metadata["source_label"] = metadata.get("source_label")
+        metadata["source_rank"] = metadata.get("source_rank")
+        metadata["retrieval_score"] = metadata.get(
+            "retrieval_score",
+            metadata.get("relevance_score"),
+        )
+
+        # Keep study_title aligned for older consumers while allowing the newer
+        # dataset_title field to coexist.
+        if metadata.get("study_title") is None and metadata.get("dataset_title") is not None:
+            metadata["study_title"] = metadata.get("dataset_title")
 
         if transcript_payload is not None:
             metadata["transcript_available"] = True
@@ -804,3 +886,25 @@ class ClipCreationService:
             return float(value)
         except (TypeError, ValueError):
             return None
+
+    def _transcript_lookup_supports_study_id(self, getter: Any) -> bool:
+        """
+        Return True if the transcript lookup callable appears to accept a
+        `study_id` keyword argument.
+
+        This avoids using a broad TypeError fallback, which could incorrectly
+        treat a real bug inside the lookup implementation as a harmless
+        signature mismatch.
+        """
+        try:
+            signature = inspect.signature(getter)
+        except (TypeError, ValueError):
+            return False
+
+        for parameter in signature.parameters.values():
+            if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if parameter.name == "study_id":
+                return True
+
+        return False

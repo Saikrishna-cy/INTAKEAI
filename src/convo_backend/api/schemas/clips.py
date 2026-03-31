@@ -26,11 +26,34 @@ class ClipSourceMetadata(BaseModel):
     """
     Flexible source metadata attached to a clip creation request/response.
 
-    This model is intentionally permissive because frontend/source payloads
-    may evolve, and the backend should preserve source facts rather than reject
-    them unnecessarily.
+    Why this model is intentionally broad
+    -------------------------------------
+    Frontend citation/source payloads can evolve over time, and the backend
+    should preserve grounded source facts rather than reject them unnecessarily.
+
+    This model already carried the strongest existing clip/playback-compatible
+    fields used by the current backend flow. It is now extended additively to
+    support multi-dataset Research Assistant citations without breaking older
+    frontend payloads.
+
+    Key compatibility goals
+    -----------------------
+    Preserve or accept metadata useful for:
+    - citation rendering
+    - click-to-video / click-to-source flows
+    - /clips request construction
+    - cross-dataset provenance
+    - future debugging / traceability
+
+    Important constraint
+    --------------------
+    This model should remain additive-only where possible. Existing fields and
+    behaviors are preserved to avoid regressions.
     """
 
+    # -------------------------------------------------------------------------
+    # General / legacy source metadata
+    # -------------------------------------------------------------------------
     participant_name: Optional[str] = None
     study_title: Optional[str] = None
     message_id: Optional[str] = None
@@ -39,6 +62,19 @@ class ClipSourceMetadata(BaseModel):
     extraction_method: Optional[str] = None
     relevance_score: Optional[float] = None
 
+    # -------------------------------------------------------------------------
+    # New additive Research Assistant multi-dataset provenance fields
+    # -------------------------------------------------------------------------
+    dataset_id: Optional[str] = None
+    project_id: Optional[str] = None
+    dataset_title: Optional[str] = None
+    retrieval_score: Optional[float] = None
+    source_label: Optional[str] = None
+    source_rank: Optional[int] = Field(default=None, ge=1)
+
+    # -------------------------------------------------------------------------
+    # Clip / retrieval / selection metadata
+    # -------------------------------------------------------------------------
     clip_type: Optional[str] = None
     query: Optional[str] = None
     utterance_index: Optional[int] = Field(default=None, ge=0)
@@ -58,7 +94,9 @@ class ClipSourceMetadata(BaseModel):
     original_video_start: Optional[float] = Field(default=None, ge=0.0)
     original_video_end: Optional[float] = Field(default=None, ge=0.0)
 
-    # Fields actually used by the backend service/tests
+    # -------------------------------------------------------------------------
+    # Fields already used by the backend clip service/tests
+    # -------------------------------------------------------------------------
     context_before: Optional[str] = None
     context_after: Optional[str] = None
     user_id: Optional[str] = None
@@ -73,6 +111,8 @@ class ClipSourceMetadata(BaseModel):
     video_start_time: Optional[float] = Field(default=None, ge=0.0)
     video_end_time: Optional[float] = Field(default=None, ge=0.0)
 
+    # Preserve unknown additive metadata from callers so the backend does not
+    # silently strip useful source facts.
     model_config = {
         "extra": "allow",
     }
@@ -105,6 +145,20 @@ class ClipTimestampResolution(BaseModel):
 class CreateClipRequest(BaseModel):
     """
     Request contract from the web/API layer into backend clip derivation.
+
+    Notes
+    -----
+    This request is intentionally compatible with both:
+    - existing study-scoped clip creation
+    - newer account-level / multi-dataset Research Assistant citation flows
+
+    The core scope fields remain unchanged:
+    - account_id
+    - study_id
+    - conversation_id
+
+    Cross-dataset provenance should primarily travel through `source_metadata`
+    so older clients are not broken by request-level shape changes.
     """
 
     account_id: str = Field(..., min_length=1)
