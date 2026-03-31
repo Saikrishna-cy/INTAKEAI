@@ -26,6 +26,7 @@ except ImportError:
     ChanClosed = Exception
 from livekit.agents.multimodal import MultimodalAgent
 from livekit.plugins import openai
+import openai as _openai_sdk  # native openai package (livekit.plugins.openai shadows 'openai' above)
 
 from livekit import rtc
 from livekit.agents import JobContext, WorkerOptions, cli, stt, transcription
@@ -1226,7 +1227,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     # _provider (shared LLM layer), not _client, so the old
                     # getattr(_sentiment_engine, '_client') always returned None.
                     _api_key = os.getenv("OPENAI_API_KEY", "").strip()
-                    _llm_client = openai.AsyncOpenAI(api_key=_api_key) if _api_key else None
+                    _llm_client = _openai_sdk.AsyncOpenAI(api_key=_api_key) if _api_key else None
                     if _llm_client is None:
                         logger.info("[SmartSkip] LLM client not available (no OPENAI_API_KEY) — using embedding only")
                     _llm_result = await _llm_detect_answered_questions(user_text, upcoming_qs, _llm_client)
