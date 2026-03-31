@@ -895,20 +895,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             if matcher_ready:
                                 logger.info("[QuestionTracker] Matcher already ready")
                     else:
-                        try:
-                            logger.info("[QuestionTracker] Waiting for matcher initialization...")
-                            # shield prevents cancelling the init task when wait_for times out
-                            await asyncio.wait_for(asyncio.shield(matcher_future), timeout=5.0)
-                            matcher_ready = (matcher is not None)
-                            if matcher_ready:
-                                logger.info("[QuestionTracker] Matcher is ready")
-                        except asyncio.TimeoutError:
-                            logger.warning("[QuestionTracker] Matcher initialization timeout — using fallback")
-                        except Exception as e:
-                            logger.warning(
-                                f"[QuestionTracker] Matcher initialization failed ({type(e).__name__}: {e}) "
-                                f"— using fallback"
-                            )
+                        # Non-blocking check — if matcher isn't ready yet, use fallback.
+                        # Blocking here would delay question detection on every agent
+                        # utterance until the matcher finishes initializing.
+                        logger.info("[QuestionTracker] Matcher not ready yet — using fallback this turn")
                 else:
                     logger.info("[QuestionTracker] Matcher not yet initialized — using fallback")
 
@@ -1358,7 +1348,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     # Retrigger agent reply now that context and instructions are updated
                     if multimodal_agent is not None and not cleanup_started:
                         try:
-                            await asyncio.sleep(0.05)
                             multimodal_agent.generate_reply(on_duplicate="cancel_existing")
                             logger.info("[SmartSkip] Retriggered agent reply with skip context")
                         except Exception as _intr_exc:
@@ -1408,25 +1397,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             logger.info("[Cleanup] Starting comprehensive cleanup sequence")
             
             try:
-                # Step 1: Cancel all background tasks
-                if background_tasks:
-                    logger.info(f"[Cleanup] Cancelling {len(background_tasks)} background tasks")
-                    for task in background_tasks:
-                        if not task.done():
-                            task.cancel()
-                    # Wait for all tasks to complete with timeout
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.gather(*background_tasks, return_exceptions=True),
-                            timeout=5.0
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning("[Cleanup] Background tasks cleanup timeout")
-
-                # Step 1.4: Finalize the last question's memory summary.
-                # The last question has no successor so its transition is never detected
-                # by on_agent_speech_committed. Without this, the final answer is silently
-                # excluded from the interview memory report.
+                # Step 1: Finalize the last question's memory summary BEFORE cancelling
+                # background tasks. The memory engine may be mid-flight processing this
+                # utterance; cancelling tasks first would discard that work silently.
                 try:
                     if current_question and current_question not in questions_completed:
                         _mem = orchestrator.get_engine("memory")
@@ -1451,7 +1424,17 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 except Exception as e:
                     logger.warning(f"[Cleanup] Error finalizing last question summary: {e}")
 
-                # Step 1.45: Persist sentiment report to DB (must run BEFORE engine shutdown
+                # Step 2: Cancel background tasks. Fire-and-forget the cancellations —
+                # don't block waiting for them to confirm. Each task has its own timeout
+                # internally; hanging here delays room disconnect and leaves the
+                # participant on a silent call.
+                if background_tasks:
+                    logger.info(f"[Cleanup] Cancelling {len(background_tasks)} background tasks")
+                    for task in background_tasks:
+                        if not task.done():
+                            task.cancel()
+
+                # Step 3: Persist sentiment report to DB (must run BEFORE engine shutdown
                 # so the engines are still alive and can produce the report).
                 try:
                     sentiment_report = orchestrator.get_sentiment_report()
@@ -1499,7 +1482,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 except Exception as e:
                     logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
 
-                # Step 1.4: Shut down modular engines gracefully before stopping the agent.
+                # Step 4: Shut down modular engines gracefully before stopping the agent.
                 # Engines flush final sentiment aggregates and release any open API connections.
                 try:
                     logger.info("[Cleanup] Shutting down analysis engines")
@@ -1508,7 +1491,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     logger.warning(f"[Cleanup] Engine shutdown error: {e}")
 
 
-                # Step 2: Remove event handlers
+                # Step 5: Remove event handlers
                 if multimodal_agent:
                     try:
                         logger.info("[Cleanup] Removing agent event handlers")
@@ -1518,7 +1501,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     except Exception as e:
                         logger.warning(f"[Cleanup] Error removing event handlers: {e}")
                 
-                # Step 3: Close OpenAI RealtimeModel sessions FIRST (before stopping agent)
+                # Step 6: Close OpenAI RealtimeModel sessions FIRST (before stopping agent)
                 # This prevents the agent from trying to push audio to closed channels
                 if realtime_model:
                     try:
@@ -1771,7 +1754,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     async def monitor_completion():
         """Monitor for interview completion and trigger cleanup"""
         try:
-            await asyncio.sleep(5)  # Initial delay
+            # No initial sleep — start monitoring immediately so that early
+            # disconnects or rapid completions are caught from the first tick.
+            # The participant_disconnected and room_disconnected handlers also
+            # trigger cleanup, but the monitor must be active to cover gaps.
 
             # Send initial state
             if len(questions) > 0 and not questions_asked:

@@ -718,11 +718,15 @@ class ChatInterviewSession:
 
         self.matcher = None
 
+        # Persist transcript BEFORE updating status so that if persistence
+        # fails the status hasn't already flipped — the session stays in its
+        # prior state and the failure is visible rather than silently lost.
+        await self._persist_transcript_snapshot()
+
         # Preserve completed interviews; only incomplete sessions should be
         # downgraded to a closed/cancelled terminal state on cleanup.
         if self.status != "completed":
             self.status = "closed"
-        await self._persist_transcript_snapshot()
 
         logger.info(f"[ChatSession] Closed session_id={self.session_id}")
 
