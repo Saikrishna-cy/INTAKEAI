@@ -798,7 +798,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 return
 
             logger.info(f"[QuestionTracker] Question {prev_q} completed (transition to Q{new_q})")
-            asyncio.create_task(tracker.mark_question_completed(prev_q))
+            _tt = asyncio.create_task(tracker.mark_question_completed(prev_q))
+            background_tasks.append(_tt)
             questions_completed.add(prev_q)
             if interview_context:
                 async with interview_context._lock:
@@ -926,7 +927,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     if detected_question:
                         if detected_question not in questions_asked:
                             logger.info(f"[QuestionTracker] Question {detected_question} started (fallback)")
-                            asyncio.create_task(tracker.mark_question_started(detected_question))
+                            _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
+                            background_tasks.append(_tt)
                             questions_asked.add(detected_question)
                             if interview_context:
                                 async with interview_context._lock:
@@ -1030,7 +1032,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     # New main question detected
                     if detected_question not in questions_asked:
                         logger.info(f"[QuestionTracker] Question {detected_question} started (semantic match)")
-                        asyncio.create_task(tracker.mark_question_started(detected_question))
+                        _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
+                        background_tasks.append(_tt)
                         questions_asked.add(detected_question)
                         if interview_context:
                             async with interview_context._lock:
@@ -1103,6 +1106,18 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         async def _run_engines_on_user_speech():
             """Pass the utterance to all registered engines in order."""
             try:
+                # If the engine init background task is still running when the first
+                # user utterance arrives, orchestrator._initialized is still False and
+                # on_user_speech() silently returns []. Wait briefly so the first
+                # utterance is not silently dropped. Cap at 5s to avoid blocking.
+                if engine_init_task is not None and not engine_init_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(engine_init_task), timeout=5.0)
+                    except (asyncio.TimeoutError, Exception) as _init_wait_exc:
+                        logger.warning(
+                            f"[Engines] Init not ready in time — this utterance may be missed: {_init_wait_exc}"
+                        )
+
                 if interview_context and _current_q_snapshot is not None:
                     async with interview_context._lock:
                         interview_context.current_question_index = _current_q_snapshot
@@ -1191,10 +1206,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
                 # ── Primary: LLM detection ──────────────────────────────
                 if upcoming_qs:
-                    _sentiment_engine = orchestrator.get_engine("sentiment")
-                    _llm_client = getattr(_sentiment_engine, '_client', None) if _sentiment_engine else None
+                    # Build the OpenAI client directly — SentimentEngine now uses
+                    # _provider (shared LLM layer), not _client, so the old
+                    # getattr(_sentiment_engine, '_client') always returned None.
+                    _api_key = os.getenv("OPENAI_API_KEY", "").strip()
+                    _llm_client = openai.AsyncOpenAI(api_key=_api_key) if _api_key else None
                     if _llm_client is None:
-                        logger.info("[SmartSkip] LLM client not available — using embedding only")
+                        logger.info("[SmartSkip] LLM client not available (no OPENAI_API_KEY) — using embedding only")
                     _llm_result = await _llm_detect_answered_questions(user_text, upcoming_qs, _llm_client)
                     if _llm_result:
                         newly_answered = set(_llm_result)
@@ -1434,6 +1452,18 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         if not task.done():
                             task.cancel()
 
+                # Step 2.5: Close the semantic matcher to release embedding resources.
+                # matcher_future is in background_tasks (cancelled above), but the
+                # matcher object itself holds in-memory caches that need explicit release.
+                try:
+                    if matcher is not None and hasattr(matcher, 'close'):
+                        _close_result = matcher.close()
+                        if asyncio.iscoroutine(_close_result):
+                            await _close_result
+                        logger.info("[Cleanup] Semantic matcher closed")
+                except Exception as _matcher_close_exc:
+                    logger.warning(f"[Cleanup] Matcher close error: {_matcher_close_exc}")
+
                 # Step 3: Persist sentiment report to DB (must run BEFORE engine shutdown
                 # so the engines are still alive and can produce the report).
                 try:
@@ -1465,20 +1495,27 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             os.environ["SUPABASE_URL"],
                             os.environ["SUPABASE_SERVICE_ROLE_KEY"],
                         )
-                        await persist_sentiment_report(
-                            supabase=_sb,
-                            participant_response_id=participant_id,
-                            study_id=str(study.get('id', '')),
-                            report=sentiment_report,
-                        )
-                        logger.info("[Cleanup] Sentiment report persisted to DB")
-                        await persist_to_analysis_tables(
-                            supabase=_sb,
-                            participant_response_id=participant_id,
-                            report=sentiment_report,
-                            question_id_map=question_id_map,
-                        )
-                        logger.info("[Cleanup] Analysis tables populated with sentiment")
+                        try:
+                            await persist_sentiment_report(
+                                supabase=_sb,
+                                participant_response_id=participant_id,
+                                study_id=str(study.get('id', '')),
+                                report=sentiment_report,
+                            )
+                            logger.info("[Cleanup] Sentiment report persisted to DB")
+                            await persist_to_analysis_tables(
+                                supabase=_sb,
+                                participant_response_id=participant_id,
+                                report=sentiment_report,
+                                question_id_map=question_id_map,
+                            )
+                            logger.info("[Cleanup] Analysis tables populated with sentiment")
+                        finally:
+                            # Always close the async client to release its HTTP connection pool
+                            try:
+                                await _sb.aclose()
+                            except Exception:
+                                pass
                 except Exception as e:
                     logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
 
@@ -1801,7 +1838,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         if q_num not in questions_completed:
                             logger.info(f"[QuestionTracker] Question {q_num} completed (timeout)")
                             await tracker.mark_question_completed(q_num)
-                            questions_completed.add(q_num)
+                            async with _transition_lock:
+                                questions_completed.add(q_num)
                     await cleanup_agent_and_connections()
                     break
 
@@ -1816,7 +1854,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         if q_num not in questions_completed:
                             logger.info(f"[QuestionTracker] Question {q_num} completed (interview ending)")
                             await tracker.mark_question_completed(q_num)
-                            questions_completed.add(q_num)
+                            async with _transition_lock:
+                                questions_completed.add(q_num)
 
                     # Send completion event to frontend
                     await tracker.send_tracking_event({
