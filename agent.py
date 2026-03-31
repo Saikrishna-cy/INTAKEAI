@@ -1061,6 +1061,24 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 elif is_follow_up and current_question:
                     logger.debug(f"[QuestionTracker] Follow-up for question {current_question}")
 
+                # ── Closing speech detection ──────────────────────────────────
+                # If this looks like the agent's final thank-you/conclusion message,
+                # signal the monitor so it can proceed immediately instead of waiting
+                # for the fixed timeout.
+                if not closing_speech_event.is_set():
+                    _closing_patterns = [
+                        "that concludes", "this concludes", "interview is complete",
+                        "interview is now complete", "thank you for your time",
+                        "thank you for participating", "thank you for taking the time",
+                        "that's all the questions", "those are all the questions",
+                        "we've covered all", "we have covered all",
+                    ]
+                    _lower = agent_text.lower()
+                    if any(p in _lower for p in _closing_patterns):
+                        logger.info("[QuestionTracker] Closing speech detected — signalling monitor")
+                        closing_speech_event.set()
+                # ─────────────────────────────────────────────────────────────
+
             except Exception as e:
                 logger.error(f"[QuestionTracker] Error in speech processing: {e}", exc_info=True)
 
@@ -1819,6 +1837,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     except Exception as e:
         logger.error(f"[Retry] Failed to attach OpenAI retry handler: {e}")
     
+    # Event set by on_agent_speech_committed when the closing/thank-you message
+    # is detected. monitor_completion waits on this instead of a fixed sleep so
+    # the UI transitions immediately after the agent finishes speaking rather than
+    # after an arbitrary timer.
+    closing_speech_event = asyncio.Event()
+
     # Also start a background monitor for completion and cleanup
     async def monitor_completion():
         """Monitor for interview completion and trigger cleanup"""
@@ -1878,8 +1902,17 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # Check if all questions have been addressed (asked, smart-skipped, or branch-skipped)
                 # Reuse the snapshot refreshed at the top of this iteration.
                 if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
-                    # Give time for final answer
-                    await asyncio.sleep(10)
+                    # Wait for the agent to deliver the closing message.
+                    # closing_speech_event is set by on_agent_speech_committed when it
+                    # detects conclusion/thank-you patterns. We fall back to a 12-second
+                    # timeout so the monitor never blocks indefinitely if the event is
+                    # missed (e.g. the model never says a closing phrase).
+                    logger.info("[QuestionTracker] All questions done — waiting for closing speech (max 12s)")
+                    try:
+                        await asyncio.wait_for(closing_speech_event.wait(), timeout=12)
+                        logger.info("[QuestionTracker] Closing speech detected — proceeding to completion")
+                    except asyncio.TimeoutError:
+                        logger.info("[QuestionTracker] Closing speech timeout — proceeding to completion anyway")
 
                     # Mark ALL remaining asked questions as complete
                     for q_num in questions_asked:
