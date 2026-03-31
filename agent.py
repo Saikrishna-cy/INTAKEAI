@@ -1150,9 +1150,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             nonlocal questions_answered_by_user, matcher, _skip_ctx_string
             try:
                 logger.info(f"[SmartSkip] Detection task started for Q{_current_q_snapshot} utterance ({len(user_text)} chars)")
-                # Determine matcher readiness without blocking LLM detection.
-                # LLM smart skip does not use the matcher at all; only the
-                # embedding fallback needs it, so never return early here.
+                # Check matcher readiness WITHOUT blocking — just snapshot current state.
+                # Waiting here delays LLM detection past the point where the agent has
+                # already started speaking, causing the mid-sentence cut-off bug.
                 _matcher_ready = False
                 if matcher_future is not None:
                     if matcher_future.done():
@@ -1161,24 +1161,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         else:
                             logger.info("[SmartSkip] Matcher previously failed — embedding fallback disabled")
                     else:
-                        try:
-                            await asyncio.wait_for(asyncio.shield(matcher_future), timeout=3.0)
-                            _matcher_ready = True
-                        except (asyncio.TimeoutError, Exception):
-                            logger.info("[SmartSkip] Matcher not ready (timeout) — embedding fallback disabled")
+                        logger.info("[SmartSkip] Matcher not ready yet — embedding fallback skipped this turn")
                 elif matcher is not None:
                     _matcher_ready = True
 
-                # Wait for the engine task (sentiment + branching) to complete so
-                # that any branch-skip decisions made on THIS utterance are visible
-                # before we compute the exclusion set.
-                if engine_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
-                    except (asyncio.TimeoutError, Exception):
-                        logger.debug("[SmartSkip] Engine task wait timed out — proceeding with snapshot")
-
-                # Start from the snapshot then add any branch-skips the engine task may have just written.
+                # Do NOT wait for the engine task before running skip detection.
+                # Sentiment and skip detection run in parallel; we only wait for
+                # sentiment later if we actually need it for attribution.
+                # Use the snapshot exclusion set (captured synchronously before any awaits).
                 exclude_from_detection = _exclude_snapshot | orchestrator.get_questions_to_skip()
 
                 from os import getenv
@@ -1238,6 +1228,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         )
 
                 # ── Attribute sentiment to smart-skipped questions ──────
+                # Wait for sentiment NOW — only if we actually have skips to attribute.
+                # This is after LLM detection so it doesn't delay the interrupt decision.
+                if newly_answered and engine_task is not None:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
+                    except (asyncio.TimeoutError, Exception):
+                        logger.debug("[SmartSkip] Sentiment wait timed out — attribution may use stale data")
+
                 if newly_answered and interview_context:
                     import copy as _copy
                     async with interview_context._lock:
@@ -1494,13 +1492,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 except Exception as e:
                     logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
 
-                # Step 1.5: Shut down modular engines gracefully before stopping the agent.
+                # Step 1.4: Shut down modular engines gracefully before stopping the agent.
                 # Engines flush final sentiment aggregates and release any open API connections.
                 try:
                     logger.info("[Cleanup] Shutting down analysis engines")
                     await orchestrator.shutdown()
                 except Exception as e:
                     logger.warning(f"[Cleanup] Engine shutdown error: {e}")
+
 
                 # Step 2: Remove event handlers
                 if multimodal_agent:
