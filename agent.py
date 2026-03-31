@@ -1899,11 +1899,17 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     })
 
                     logger.info("[QuestionTracker] Interview complete - agent will deliver closing message")
-                    # DO NOT close the OpenAI connection here!
-                    # The agent needs to deliver the closing message to the participant
-                    # Connection will be closed when participant disconnects
 
-                    logger.info("[QuestionTracker] Waiting for user to disconnect after hearing closing message")
+                    # Wait for the agent to finish delivering the closing message,
+                    # then disconnect the room so the frontend receives the disconnect
+                    # event and can redirect to the completion screen.
+                    # Without this, the room stays open indefinitely and the UI is stuck.
+                    await asyncio.sleep(12)
+                    logger.info("[QuestionTracker] Auto-disconnecting room after closing message")
+                    try:
+                        await ctx.room.disconnect()
+                    except Exception as _dc_exc:
+                        logger.warning(f"[QuestionTracker] Auto-disconnect error: {_dc_exc}")
                     break
 
             # Final sync
