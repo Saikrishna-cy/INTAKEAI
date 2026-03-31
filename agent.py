@@ -1168,6 +1168,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # Do NOT wait for the engine task before running skip detection.
                 # Sentiment and skip detection run in parallel; we only wait for
                 # sentiment later if we actually need it for attribution.
+                # Trade-off: same-turn branching updates and dynamic questions added
+                # by the engine task on THIS utterance may not yet be in
+                # orchestrator.get_questions_to_skip(), so they won't appear in the
+                # exclusion set. This is acceptable — they'll be excluded on the
+                # next utterance, and the LLM prompt already carries the branch context.
                 # Use the snapshot exclusion set (captured synchronously before any awaits).
                 exclude_from_detection = _exclude_snapshot | orchestrator.get_questions_to_skip()
 
@@ -1227,143 +1232,145 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             f"(LLM + embedding, threshold={smart_skip_threshold:.2f})"
                         )
 
-                # ── Attribute sentiment to smart-skipped questions ──────
-                # Wait for sentiment NOW — only if we actually have skips to attribute.
-                # This is after LLM detection so it doesn't delay the interrupt decision.
-                if newly_answered and engine_task is not None:
-                    try:
-                        await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
-                    except (asyncio.TimeoutError, Exception):
-                        logger.debug("[SmartSkip] Sentiment wait timed out — attribution may use stale data")
-
-                if newly_answered and interview_context:
-                    import copy as _copy
-                    async with interview_context._lock:
-                        _latest = next(
-                            (s for s in reversed(interview_context.sentiment_history)
-                             if s.question_index == _current_q_snapshot),
-                            None,
-                        )
-                        if _latest is None:
-                            logger.info(
-                                f"[SmartSkip] No confirmed sentiment for Q{_current_q_snapshot} — "
-                                "skipped questions will not inherit sentiment"
-                            )
-                        if _latest is not None:
-                            for _skip_q in newly_answered:
-                                _skipped_result = _copy.copy(_latest)
-                                _skipped_result.question_index = _skip_q
-                                interview_context.sentiment_history.append(_skipped_result)
-                                if _skip_q not in interview_context.question_sentiments:
-                                    interview_context.question_sentiments[_skip_q] = []
-                                interview_context.question_sentiments[_skip_q].append(_skipped_result)
-                                logger.info(
-                                    f"[SmartSkip] Attributed sentiment "
-                                    f"{_latest.score:+.2f} ({_latest.label.value}) to skipped Q{_skip_q}"
-                                )
+                # Discard the question that was active when the user spoke (snapshot),
+                # NOT current_question which may have advanced.
+                newly_answered.discard(_current_q_snapshot)
 
                 if newly_answered:
-                    # Discard the question that was active when the user spoke (snapshot),
-                    # NOT current_question which may have advanced.
-                    newly_answered.discard(_current_q_snapshot)
+                    questions_answered_by_user.update(newly_answered)
+                    logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
+                    logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
 
-                    if newly_answered:
-                        questions_answered_by_user.update(newly_answered)
-                        logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
-                        logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
+                    # ── Interrupt immediately ────────────────────────────────────
+                    # Stop the agent as soon as a skip is confirmed (~500ms after
+                    # user speech). Everything below (sentiment attribution, history
+                    # injection, instruction update) runs while the agent is already
+                    # silent, so none of it adds to the perceived cut-off delay.
+                    if multimodal_agent is not None and not cleanup_started:
+                        try:
+                            multimodal_agent.interrupt()
+                            logger.info("[SmartSkip] Agent interrupted — skip confirmed, processing context")
+                        except Exception as _intr_exc:
+                            logger.debug(f"[SmartSkip] Interrupt failed: {_intr_exc}")
 
-                        # Sync to shared context so engines and orchestrator can see them
-                        if interview_context:
-                            async with interview_context._lock:
-                                interview_context.questions_skipped_by_user.update(newly_answered)
+                    # ── Attribute sentiment to smart-skipped questions ───────────
+                    # Wait for the sentiment engine task NOW — the agent is already
+                    # stopped so this 2s window no longer delays the cut-off.
+                    if engine_task is not None:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(engine_task), timeout=2.0)
+                        except (asyncio.TimeoutError, Exception):
+                            logger.debug("[SmartSkip] Sentiment wait timed out — attribution may use stale data")
 
-                        # Build dynamic question text map for lookups below (indices > len(questions))
-                        _dq_text_map = {
-                            dq.get('_dynamic_index'): dq.get('question', '')
-                            for dq in (orchestrator.get_dynamic_questions() if orchestrator else [])
-                        }
-
-                        # Inject a synthetic assistant turn into the conversation history
-                        # for each skipped question. This creates an explicit "already covered"
-                        # record that the LLM cannot ignore regardless of session instructions.
-                        for q_idx in sorted(newly_answered):
-                            if q_idx <= len(questions):
-                                q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
-                            else:
-                                q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
-                            ack = (
-                                f"The participant already addressed question {q_idx} "
-                                f'("{q_text[:60]}") in their previous response. '
-                                f"I have noted this and will not ask it again."
+                    if interview_context:
+                        import copy as _copy
+                        async with interview_context._lock:
+                            _latest = next(
+                                (s for s in reversed(interview_context.sentiment_history)
+                                 if s.question_index == _current_q_snapshot),
+                                None,
                             )
-                            try:
-                                if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
-                                    realtime_model.sessions[0].conversation.item.create(
-                                        llm.ChatMessage(role="assistant", content=ack)
-                                    )
-                                    logger.info(
-                                        f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
-                                        f"— backtracking prevention active"
-                                    )
-                            except Exception as _inj_exc:
-                                logger.debug(
-                                    f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
-                                )
-
-                        # Interrupt the in-progress agent response so the LLM regenerates
-                        # with the synthetic item visible in context. Without this, the LLM
-                        # has already started generating (~1s after user speech) and the
-                        # item.create() above only affects the next turn.
-                        if multimodal_agent is not None and not cleanup_started:
-                            try:
-                                multimodal_agent.interrupt()
-                                await asyncio.sleep(0.05)
-                                multimodal_agent.generate_reply(on_duplicate="cancel_existing")
+                            if _latest is None:
                                 logger.info(
-                                    "[SmartSkip] Interrupted agent response "
-                                    "— retriggering with updated context"
+                                    f"[SmartSkip] No confirmed sentiment for Q{_current_q_snapshot} — "
+                                    "skipped questions will not inherit sentiment"
                                 )
-                            except Exception as _intr_exc:
-                                logger.debug(
-                                    f"[SmartSkip] Interrupt/retrigger failed: {_intr_exc}"
-                                )
+                            if _latest is not None:
+                                for _skip_q in newly_answered:
+                                    _skipped_result = _copy.copy(_latest)
+                                    _skipped_result.question_index = _skip_q
+                                    interview_context.sentiment_history.append(_skipped_result)
+                                    if _skip_q not in interview_context.question_sentiments:
+                                        interview_context.question_sentiments[_skip_q] = []
+                                    interview_context.question_sentiments[_skip_q].append(_skipped_result)
+                                    logger.info(
+                                        f"[SmartSkip] Attributed sentiment "
+                                        f"{_latest.score:+.2f} ({_latest.label.value}) to skipped Q{_skip_q}"
+                                    )
 
-                        # Also update session instructions (belt-and-suspenders)
-                        skip_lines = [
-                            "\n\n---",
-                            "## Smart Skip — Already Answered by Participant",
-                            "The participant already addressed the following question(s) in an earlier response.",
-                            "Do NOT ask these questions again — they have been covered:",
-                        ]
-                        for q_idx in sorted(newly_answered):
-                            if q_idx <= len(questions):
-                                q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
+                    # Sync to shared context so engines and orchestrator can see them
+                    if interview_context:
+                        async with interview_context._lock:
+                            interview_context.questions_skipped_by_user.update(newly_answered)
+
+                    # Build dynamic question text map for lookups below (indices > len(questions))
+                    _dq_text_map = {
+                        dq.get('_dynamic_index'): dq.get('question', '')
+                        for dq in (orchestrator.get_dynamic_questions() if orchestrator else [])
+                    }
+
+                    # Inject a synthetic assistant turn into the conversation history
+                    # for each skipped question. This creates an explicit "already covered"
+                    # record that the LLM cannot ignore regardless of session instructions.
+                    for q_idx in sorted(newly_answered):
+                        if q_idx <= len(questions):
+                            q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
+                        else:
+                            q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
+                        ack = (
+                            f"The participant already addressed question {q_idx} "
+                            f'("{q_text[:60]}") in their previous response. '
+                            f"I have noted this and will not ask it again."
+                        )
+                        try:
+                            if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
+                                realtime_model.sessions[0].conversation.item.create(
+                                    llm.ChatMessage(role="assistant", content=ack)
+                                )
+                                logger.info(
+                                    f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
+                                    f"— backtracking prevention active"
+                                )
+                        except Exception as _inj_exc:
+                            logger.debug(
+                                f"[SmartSkip] Could not inject synthetic item for Q{q_idx}: {_inj_exc}"
+                            )
+
+                    # Update session instructions (belt-and-suspenders alongside history injection)
+                    skip_lines = [
+                        "\n\n---",
+                        "## Smart Skip — Already Answered by Participant",
+                        "The participant already addressed the following question(s) in an earlier response.",
+                        "Do NOT ask these questions again — they have been covered:",
+                    ]
+                    for q_idx in sorted(newly_answered):
+                        if q_idx <= len(questions):
+                            q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
+                        else:
+                            q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
+                        skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
+                    skip_lines.append("---")
+                    new_skip_block = "\n".join(skip_lines)
+                    async with _skip_ctx_lock:
+                        _skip_ctx_string += new_skip_block
+                        if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
+                            skip_blocks = _skip_ctx_string.split("\n\n---")
+                            while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
+                                if len(skip_blocks) <= 1:
+                                    _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
+                                    break
+                                skip_blocks.pop(0)
                             else:
-                                q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
-                            skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
-                        skip_lines.append("---")
-                        new_skip_block = "\n".join(skip_lines)
-                        async with _skip_ctx_lock:
-                            _skip_ctx_string += new_skip_block
-                            if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
-                                skip_blocks = _skip_ctx_string.split("\n\n---")
-                                while len("\n\n---".join(skip_blocks)) > _MAX_SKIP_CTX_CHARS:
-                                    if len(skip_blocks) <= 1:
-                                        _skip_ctx_string = skip_blocks[0][:_MAX_SKIP_CTX_CHARS]
-                                        break
-                                    skip_blocks.pop(0)
-                                else:
-                                    _skip_ctx_string = "\n\n---".join(skip_blocks)
+                                _skip_ctx_string = "\n\n---".join(skip_blocks)
 
-                        await _push_llm_instructions()
+                    await _push_llm_instructions()
 
-                        await tracker.send_tracking_event({
-                            "type": "smart_skip_detected",
-                            "participantId": tracker.anonymous_id,
-                            "questionsAnswered": sorted(newly_answered),
-                            "totalSkipped": len(questions_answered_by_user),
-                            "timestamp": datetime.now().isoformat(),
-                        })
+                    # Retrigger agent reply now that context and instructions are updated
+                    if multimodal_agent is not None and not cleanup_started:
+                        try:
+                            await asyncio.sleep(0.05)
+                            multimodal_agent.generate_reply(on_duplicate="cancel_existing")
+                            logger.info("[SmartSkip] Retriggered agent reply with skip context")
+                        except Exception as _intr_exc:
+                            logger.debug(f"[SmartSkip] Retrigger failed: {_intr_exc}")
+
+                    await tracker.send_tracking_event({
+                        "type": "smart_skip_detected",
+                        "participantId": tracker.anonymous_id,
+                        "questionsAnswered": sorted(newly_answered),
+                        "totalSkipped": len(questions_answered_by_user),
+                        "timestamp": datetime.now().isoformat(),
+                    })
 
             except Exception as e:
                 import traceback as _tb
