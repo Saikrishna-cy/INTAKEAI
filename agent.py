@@ -1730,11 +1730,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         logger.warning(f"[Cleanup] Error removing retry handler: {e}")
                 
                 # Step 6: Final state sync if tracker is available
-                tracker.room_closed = True  # Ensure no more retries after sync
                 try:
                     await tracker.sync_state()
                 except Exception as e:
                     logger.warning(f"[Cleanup] Error in final state sync: {e}")
+                tracker.room_closed = True  # Block any further retries after sync completes
 
                 # Step 7: Cancel any remaining asyncio tasks (e.g. STTSegmentsForwarder)
                 # so the event loop doesn't log "Task destroyed but pending" on exit.
@@ -1770,8 +1770,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         """Handle participant disconnect events"""
         if participant_obj.identity == participant_id:
             logger.info(f"[Cleanup] Participant {participant_id} disconnected, triggering cleanup")
-            asyncio.create_task(cleanup_agent_and_connections())
-    
+            _t = asyncio.create_task(cleanup_agent_and_connections())
+            _t.add_done_callback(lambda t: logger.error(f"[Cleanup] participant_disconnected cleanup failed: {t.exception()}") if not t.cancelled() and t.exception() else None)
+            background_tasks.append(_t)
+
     # Handle room disconnection
     @ctx.room.on("disconnected")
     def on_room_disconnected():
@@ -1780,7 +1782,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         # Mark tracker so pending send_tracking_event retries abort immediately
         # instead of waiting 1+2+4s of exponential backoff on a closed channel.
         tracker.room_closed = True
-        asyncio.create_task(cleanup_agent_and_connections())
+        _t = asyncio.create_task(cleanup_agent_and_connections())
+        _t.add_done_callback(lambda t: logger.error(f"[Cleanup] room_disconnected cleanup failed: {t.exception()}") if not t.cancelled() and t.exception() else None)
+        background_tasks.append(_t)
     
     # Start matcher BEFORE registering event handlers so handlers always see a valid
     # (possibly pending) future. If handlers are registered first, an early speech event
@@ -1789,6 +1793,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     logger.info("[QuestionTracker] Starting background matcher initialization")
     matcher_future = asyncio.create_task(initialize_matcher_async())
     background_tasks.append(matcher_future)
+
+    # Declare closing_speech_event BEFORE registering handlers so that
+    # _process_agent_speech can always reference it without NameError, even if
+    # the agent speaks in the first few seconds before monitor_completion starts.
+    closing_speech_event = asyncio.Event()
 
     # Register ALL handlers AFTER matcher_future is assigned
     logger.info("[QuestionTracker] Registering speech event handlers")
@@ -1883,12 +1892,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     except Exception as e:
         logger.error(f"[Retry] Failed to attach OpenAI retry handler: {e}")
     
-    # Event set by on_agent_speech_committed when the closing/thank-you message
-    # is detected. monitor_completion waits on this instead of a fixed sleep so
-    # the UI transitions immediately after the agent finishes speaking rather than
-    # after an arbitrary timer.
-    closing_speech_event = asyncio.Event()
-
     # Also start a background monitor for completion and cleanup
     async def monitor_completion():
         """Monitor for interview completion and trigger cleanup"""
