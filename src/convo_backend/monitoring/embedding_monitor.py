@@ -195,16 +195,21 @@ class EmbeddingMonitor:
                 logger.info("Monthly cost counter reset")
 
 
-# Global monitor instance
+# Global monitor instance and its background task reference.
+# The task reference must be kept alive — a GC'd task is silently cancelled.
 _monitor = None
+_monitor_task = None
 
 def get_monitor() -> EmbeddingMonitor:
     """Get or create global monitor instance."""
-    global _monitor
+    global _monitor, _monitor_task
     if _monitor is None:
         _monitor = EmbeddingMonitor()
-        # Start monitoring loop in background
-        asyncio.create_task(_monitor.start_monitoring_loop())
+        _monitor_task = asyncio.create_task(_monitor.start_monitoring_loop())
+        _monitor_task.add_done_callback(lambda t: (
+            logger.warning(f"[EmbeddingMonitor] Monitoring loop ended unexpectedly: {t.exception()}")
+            if not t.cancelled() and t.exception() else None
+        ))
     return _monitor
 
 

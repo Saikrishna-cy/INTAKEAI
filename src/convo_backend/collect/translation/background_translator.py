@@ -197,9 +197,11 @@ class BackgroundTranslationService:
         self._is_running = False
         logger.info("Background translation worker stopped")
 
-# Singleton instance
+# Singleton instance and worker task reference.
+# Keeping the task reference prevents the GC from silently cancelling it.
 _service_instance = None
 _service_lock = asyncio.Lock()
+_worker_task = None
 
 async def get_translation_service() -> BackgroundTranslationService:
     """Get or create singleton translation service instance."""
@@ -227,9 +229,15 @@ async def translate_study_on_creation(study_id: str, study_language: str):
         # Queue the translation job
         await service.queue_translation(study_id, study_language)
         
-        # Start worker if not running
+        # Start worker if not running. Store the task reference so the GC
+        # doesn't silently cancel the background loop.
         if not service._is_running:
-            asyncio.create_task(service.start_worker())
+            global _worker_task
+            _worker_task = asyncio.create_task(service.start_worker())
+            _worker_task.add_done_callback(lambda t: (
+                logger.warning(f"[Translation] Worker task ended unexpectedly: {t.exception()}")
+                if not t.cancelled() and t.exception() else None
+            ))
         
         logger.info(f"Translation queued for new study {study_id}")
         

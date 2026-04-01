@@ -77,6 +77,20 @@ logger.setLevel(logging.INFO)
 for _noisy_logger in ("hpack", "httpcore", "httpcore.http2", "httpx"):
     logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 
+# Shared AsyncOpenAI client — created once at module level and reused across
+# all skip-detection calls. Creating a new client per call leaks the underlying
+# httpx.AsyncClient (connection pool + file descriptors) because the caller
+# never closes the short-lived instance. One shared client avoids this entirely.
+_SHARED_OPENAI_CLIENT: "_openai_sdk.AsyncOpenAI | None" = None
+
+def _get_shared_openai_client() -> "_openai_sdk.AsyncOpenAI | None":
+    global _SHARED_OPENAI_CLIENT
+    if _SHARED_OPENAI_CLIENT is None:
+        _api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if _api_key:
+            _SHARED_OPENAI_CLIENT = _openai_sdk.AsyncOpenAI(api_key=_api_key)
+    return _SHARED_OPENAI_CLIENT
+
 # --- LLM-powered smart skip detection ----------------------------
 
 async def _llm_detect_answered_questions(
@@ -1247,11 +1261,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
                 # ── Primary: LLM detection ──────────────────────────────
                 if upcoming_qs:
-                    # Build the OpenAI client directly — SentimentEngine now uses
-                    # _provider (shared LLM layer), not _client, so the old
-                    # getattr(_sentiment_engine, '_client') always returned None.
-                    _api_key = os.getenv("OPENAI_API_KEY", "").strip()
-                    _llm_client = _openai_sdk.AsyncOpenAI(api_key=_api_key) if _api_key else None
+                    _llm_client = _get_shared_openai_client()
                     if _llm_client is None:
                         logger.info("[SmartSkip] LLM client not available (no OPENAI_API_KEY) — using embedding only")
                     _llm_result = await _llm_detect_answered_questions(user_text, upcoming_qs, _llm_client)
@@ -1454,7 +1464,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         shutdown_requested = True
         # Use call_soon_threadsafe to schedule cleanup in the event loop from signal context
         if loop and not loop.is_closed():
-            loop.call_soon_threadsafe(lambda: asyncio.create_task(cleanup_agent_and_connections()))
+            def _schedule_cleanup():
+                _t = asyncio.create_task(cleanup_agent_and_connections())
+                _t.add_done_callback(lambda t: (
+                    logger.warning(f"[Cleanup] Signal-triggered cleanup failed: {t.exception()}")
+                    if not t.cancelled() and t.exception() else None
+                ))
+            loop.call_soon_threadsafe(_schedule_cleanup)
     
     # Comprehensive cleanup function
     async def cleanup_agent_and_connections():

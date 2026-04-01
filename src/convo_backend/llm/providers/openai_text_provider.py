@@ -29,6 +29,19 @@ import openai
 
 from convo_backend.llm.providers.base import BaseTextProvider
 
+# Shared client — reused across all generate_text() calls to avoid leaking
+# the underlying httpx.AsyncClient connection pool on every invocation.
+_SHARED_CLIENT: "openai.AsyncOpenAI | None" = None
+
+def _get_client() -> openai.AsyncOpenAI:
+    global _SHARED_CLIENT
+    if _SHARED_CLIENT is None:
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY is not set")
+        _SHARED_CLIENT = openai.AsyncOpenAI(api_key=api_key)
+    return _SHARED_CLIENT
+
 
 class OpenAITextProvider(BaseTextProvider):
     """
@@ -45,11 +58,7 @@ class OpenAITextProvider(BaseTextProvider):
         temperature: float = 0.3,
         response_format: dict | None = None,  # ✅ NEW
     ) -> str:
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
-        if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set")
-
-        client = openai.AsyncOpenAI(api_key=api_key)
+        client = _get_client()
 
         request_payload = dict(
             model=model,
