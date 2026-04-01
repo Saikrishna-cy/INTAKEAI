@@ -228,6 +228,7 @@ class QuestionTracker:
         self.question_states = {}  # Track state of each question
         self.last_event_time = time.time()
         self._state_lock = asyncio.Lock()  # Prevent race conditions in state updates
+        self.room_closed = False  # Set when room disconnects — stops retry loops immediately
         
     async def mark_question_started(self, question_num: int):
         """Send event when a question starts"""
@@ -260,6 +261,9 @@ class QuestionTracker:
         
     async def send_tracking_event(self, data: dict, retry_count: int = 0, max_retries: int = 3):
         """Send tracking event via data channel with retry logic"""
+        # Room already closed — skip immediately, no point retrying
+        if self.room_closed:
+            return
         try:
             # Add metadata
             data["source"] = "backend_agent"
@@ -287,6 +291,9 @@ class QuestionTracker:
             logger.error(f"[QuestionTracker] Failed to send tracking event (attempt {retry_count + 1}/{max_retries}): {e}")
             
             # Implement exponential backoff retry
+            if self.room_closed:
+                logger.debug(f"[QuestionTracker] Room closed — dropping event: {data.get('type')}")
+                return
             if retry_count < max_retries:
                 wait_time = 2 ** retry_count  # 1s, 2s, 4s
                 logger.info(f"[QuestionTracker] Retrying in {wait_time} seconds...")
@@ -503,7 +510,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         turn_detection=openai.realtime.ServerVadOptions(
             threshold=0.5,
             prefix_padding_ms=300,
-            silence_duration_ms=800
+            silence_duration_ms=1200
         ),
         instructions=(
             prompt
@@ -746,7 +753,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             # In production, this can take too long and cause timeouts
             try:
                 # Set timeout based on environment (longer for local development)
-                timeout_seconds = float(os.getenv('MATCHER_INIT_TIMEOUT', '15.0'))
+                timeout_seconds = float(os.getenv('MATCHER_INIT_TIMEOUT', '8.0'))
                 logger.info(f"[MatcherInit] Initializing matcher with {timeout_seconds}s timeout")
                 import time as _t
                 t_matcher_start = _t.time()
@@ -1723,11 +1730,25 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         logger.warning(f"[Cleanup] Error removing retry handler: {e}")
                 
                 # Step 6: Final state sync if tracker is available
+                tracker.room_closed = True  # Ensure no more retries after sync
                 try:
                     await tracker.sync_state()
                 except Exception as e:
                     logger.warning(f"[Cleanup] Error in final state sync: {e}")
-                
+
+                # Step 7: Cancel any remaining asyncio tasks (e.g. STTSegmentsForwarder)
+                # so the event loop doesn't log "Task destroyed but pending" on exit.
+                try:
+                    _current = asyncio.current_task()
+                    _pending = [t for t in asyncio.all_tasks() if t is not _current and not t.done()]
+                    if _pending:
+                        logger.debug(f"[Cleanup] Cancelling {len(_pending)} orphaned tasks")
+                        for _t in _pending:
+                            _t.cancel()
+                        await asyncio.gather(*_pending, return_exceptions=True)
+                except Exception as e:
+                    logger.debug(f"[Cleanup] Error cancelling orphaned tasks: {e}")
+
                 logger.info("[Cleanup] Cleanup sequence completed successfully")
                 
             except Exception as e:
@@ -1756,6 +1777,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     def on_room_disconnected():
         """Handle room disconnect events"""
         logger.info("[Cleanup] Room disconnected, triggering cleanup")
+        # Mark tracker so pending send_tracking_event retries abort immediately
+        # instead of waiting 1+2+4s of exponential backoff on a closed channel.
+        tracker.room_closed = True
         asyncio.create_task(cleanup_agent_and_connections())
     
     # Start matcher BEFORE registering event handlers so handlers always see a valid
@@ -1892,6 +1916,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             # the while-condition and the inner early-exit check use the same
             # consistent value.
             _branch_skip_snapshot: set = orchestrator.get_questions_to_skip()
+            # Tracks consecutive monitor cycles where all questions appear covered.
+            # Requires 2 consecutive cycles (≥5s apart) before triggering completion,
+            # preventing rapid back-to-back question-asking from causing a false early end.
+            _all_asked_cycles = 0
 
             while len(questions_completed | questions_answered_by_user | _branch_skip_snapshot) < _total_q():
                 # Refresh snapshot at the top of each new iteration
@@ -1921,8 +1949,17 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     await cleanup_agent_and_connections()
                     break
 
-                # Check if all questions have been addressed (asked, smart-skipped, or branch-skipped)
-                # Reuse the snapshot refreshed at the top of this iteration.
+                # Check if all questions have been addressed (asked, smart-skipped, or branch-skipped).
+                # Require 2 consecutive cycles to confirm — prevents rapid question-asking
+                # (agent asks Q4+Q5 back-to-back) from triggering a premature disconnect.
+                if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
+                    _all_asked_cycles += 1
+                    if _all_asked_cycles < 2:
+                        logger.info(f"[QuestionTracker] All questions asked — confirming in next cycle ({_all_asked_cycles}/2)")
+                        continue
+                else:
+                    _all_asked_cycles = 0
+
                 if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
                     # Wait for the agent to deliver the closing message.
                     # closing_speech_event is set by on_agent_speech_committed when it
