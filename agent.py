@@ -58,10 +58,16 @@ import asyncio
 
 load_dotenv(dotenv_path=".env")                          # base config (.env)
 load_dotenv(dotenv_path=".env.local", override=True)     # local overrides if file exists
+_LOG_FILE = "/tmp/convo-agent.log"
+_log_fmt = "%(asctime)s - %(levelname)-4s %(name)s - %(message)s"
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)-4s %(name)s - %(message)s",
+    format=_log_fmt,
     force=True,
+    handlers=[
+        logging.StreamHandler(),                          # stdout (terminal)
+        logging.FileHandler(_LOG_FILE, mode="a"),         # file (readable by Claude)
+    ],
 )
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
@@ -483,7 +489,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         turn_detection=openai.realtime.ServerVadOptions(
             threshold=0.5,
             prefix_padding_ms=300,
-            silence_duration_ms=2000
+            silence_duration_ms=800
         ),
         instructions=(
             prompt
