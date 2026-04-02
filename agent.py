@@ -72,9 +72,14 @@ logging.basicConfig(
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 
-# Suppress verbose HTTP/2 debug loggers — hpack/httpcore flood the output
-# with binary frame encoding noise that buries the actual application logs.
-for _noisy_logger in ("hpack", "httpcore", "httpcore.http2", "httpx"):
+# Suppress verbose debug loggers that flood the output and bury application logs.
+for _noisy_logger in (
+    "hpack", "httpcore", "httpcore.http2", "httpx",
+    "livekit.agents",                   # internal agent lifecycle debug noise
+    "livekit.plugins.openai.realtime",  # S2S WebSocket frame-level noise
+    "livekit",                          # Rust bridge debug events
+    "openai._base_client",              # per-request HTTP debug lines
+):
     logging.getLogger(_noisy_logger).setLevel(logging.WARNING)
 
 # Shared AsyncOpenAI client — created once at module level and reused across
@@ -1602,9 +1607,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             )
                             logger.info("[Cleanup] Analysis tables populated with sentiment")
                         finally:
-                            # Always close the async client to release its HTTP connection pool
+                            # Always close the async client to release its HTTP connection pool.
+                            # The Supabase Python library uses .aclose() on some versions and
+                            # .close() on others — try both gracefully.
                             try:
-                                await _sb.aclose()
+                                if hasattr(_sb, 'aclose'):
+                                    await _sb.aclose()
+                                elif hasattr(_sb, 'close'):
+                                    await _sb.close()
                             except Exception as _close_exc:
                                 logger.warning(f"[Cleanup] Failed to close Supabase async client: {_close_exc}")
                 except Exception as e:
@@ -1932,7 +1942,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             # consistent value.
             _branch_skip_snapshot: set = orchestrator.get_questions_to_skip()
             # Tracks consecutive monitor cycles where all questions appear covered.
-            # Requires 2 consecutive cycles (≥5s apart) before triggering completion,
+            # Requires 2 consecutive 2s cycles before triggering completion,
             # preventing rapid back-to-back question-asking from causing a false early end.
             _all_asked_cycles = 0
 
@@ -1951,7 +1961,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     await cleanup_agent_and_connections()
                     break
 
-                await asyncio.sleep(5)
+                await asyncio.sleep(2)
 
                 if loop_ref.time() - start_time > timeout:
                     logger.warning("[QuestionTracker] Interview timeout reached")
@@ -1965,12 +1975,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     break
 
                 # Check if all questions have been addressed (asked, smart-skipped, or branch-skipped).
-                # Require 2 consecutive cycles to confirm — prevents rapid question-asking
+                # Require 2 consecutive 2s cycles to confirm — prevents rapid question-asking
                 # (agent asks Q4+Q5 back-to-back) from triggering a premature disconnect.
                 if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
                     _all_asked_cycles += 1
                     if _all_asked_cycles < 2:
                         logger.info(f"[QuestionTracker] All questions asked — confirming in next cycle ({_all_asked_cycles}/2)")
+                        await asyncio.sleep(2)
                         continue
                 else:
                     _all_asked_cycles = 0
