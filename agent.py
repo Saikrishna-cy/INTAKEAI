@@ -69,6 +69,15 @@ logging.basicConfig(
         logging.FileHandler(_LOG_FILE, mode="a"),         # file (readable by Claude)
     ],
 )
+# Force line-buffered stdout so every log line appears in the terminal
+# immediately. Without this, Python buffers subprocess output and the
+# terminal appears silent even though logs are being written.
+import sys as _sys
+try:
+    _sys.stdout.reconfigure(line_buffering=True)
+    _sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 
@@ -988,6 +997,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
                             background_tasks.append(_tt)
                             questions_asked.add(detected_question)
+                            _signal_all_questions_done_if_complete()
                             if interview_context:
                                 async with interview_context._lock:
                                     interview_context.questions_asked.add(detected_question)
@@ -1096,6 +1106,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
                         background_tasks.append(_tt)
                         questions_asked.add(detected_question)
+                        _signal_all_questions_done_if_complete()
                         if interview_context:
                             async with interview_context._lock:
                                 interview_context.questions_asked.add(detected_question)
@@ -1323,6 +1334,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     questions_answered_by_user.update(newly_answered)
                     logger.info(f"[SmartSkip] User pre-answered questions: {sorted(newly_answered)}")
                     logger.info(f"[SmartSkip] Total to skip: {sorted(questions_answered_by_user)}")
+                    _signal_all_questions_done_if_complete()
 
                     # ── Interrupt immediately ────────────────────────────────────
                     # Stop the agent as soon as a skip is confirmed (~500ms after
@@ -1816,10 +1828,23 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     matcher_future = asyncio.create_task(initialize_matcher_async())
     background_tasks.append(matcher_future)
 
-    # Declare closing_speech_event BEFORE registering handlers so that
-    # _process_agent_speech can always reference it without NameError, even if
-    # the agent speaks in the first few seconds before monitor_completion starts.
+    # Declare events BEFORE registering handlers so handlers can always set them
+    # without a NameError window, even if the agent speaks in the first few seconds.
     closing_speech_event = asyncio.Event()
+    # Fired the moment all questions are covered (asked/answered/skipped).
+    # The monitor awaits this instead of sleeping so completion is detected
+    # within milliseconds rather than on the next 2-second poll cycle.
+    all_questions_done_event = asyncio.Event()
+
+    def _signal_all_questions_done_if_complete():
+        """Set all_questions_done_event if every question is now covered."""
+        if all_questions_done_event.is_set():
+            return
+        _bs = orchestrator.get_questions_to_skip()
+        _total = len(questions) + len(orchestrator.get_dynamic_questions())
+        if len(questions_asked | questions_answered_by_user | _bs) >= _total:
+            logger.info("[QuestionTracker] All questions covered — signalling monitor immediately")
+            all_questions_done_event.set()
 
     # Register ALL handlers AFTER matcher_future is assigned
     logger.info("[QuestionTracker] Registering speech event handlers")
@@ -1961,7 +1986,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     await cleanup_agent_and_connections()
                     break
 
-                await asyncio.sleep(2)
+                # Wait for the all_questions_done_event (set instantly when any handler
+                # marks the last question covered) or fall back to a 2s poll tick so we
+                # still catch branch-skip changes that happen outside the handlers.
+                try:
+                    await asyncio.wait_for(all_questions_done_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass  # Normal — just means no event fired, continue polling
 
                 if loop_ref.time() - start_time > timeout:
                     logger.warning("[QuestionTracker] Interview timeout reached")
@@ -1980,11 +2011,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
                     _all_asked_cycles += 1
                     if _all_asked_cycles < 2:
-                        logger.info(f"[QuestionTracker] All questions asked — confirming in next cycle ({_all_asked_cycles}/2)")
-                        await asyncio.sleep(2)
+                        logger.info(f"[QuestionTracker] All questions asked — confirming in 0.5s ({_all_asked_cycles}/2)")
+                        await asyncio.sleep(0.5)
                         continue
                 else:
                     _all_asked_cycles = 0
+                    all_questions_done_event.clear()  # Reset so it can fire again if state changes
 
                 if len(questions_asked | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
                     # Wait for the agent to deliver the closing message.
