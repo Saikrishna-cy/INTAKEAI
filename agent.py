@@ -73,7 +73,14 @@ load_dotenv(dotenv_path=".env.local", override=True)     # local overrides if fi
 _LOG_FILE = "/tmp/convo-agent.log"
 _log_fmt = "%(asctime)s - %(levelname)-4s %(name)s - %(message)s"
 import sys as _sys_log
-_stream_handler = logging.StreamHandler(_sys_log.stderr)  # stderr survives LiveKit's stdout capture
+# Flush stdout immediately — Python buffers subprocess output by default which
+# makes the terminal look silent. Open a new unbuffered wrapper around fd 1.
+try:
+    _sys_log.stdout = open(_sys_log.stdout.fileno(), mode='w', buffering=1, closefd=False)
+    _sys_log.stderr = open(_sys_log.stderr.fileno(), mode='w', buffering=1, closefd=False)
+except Exception:
+    pass
+_stream_handler = logging.StreamHandler(_sys_log.stdout)
 _stream_handler.setFormatter(logging.Formatter(_log_fmt))
 logging.basicConfig(
     level=logging.INFO,
@@ -81,7 +88,7 @@ logging.basicConfig(
     force=True,
     handlers=[
         _stream_handler,
-        logging.FileHandler(_LOG_FILE, mode="a"),         # file fallback
+        logging.FileHandler(_LOG_FILE, mode="a"),
     ],
 )
 logger = logging.getLogger("convo-agent-worker")
@@ -1003,7 +1010,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
                             background_tasks.append(_tt)
                             questions_asked.add(detected_question)
-                            _signal_all_questions_done_if_complete()
                             if interview_context:
                                 async with interview_context._lock:
                                     interview_context.questions_asked.add(detected_question)
@@ -1112,7 +1118,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         _tt = asyncio.create_task(tracker.mark_question_started(detected_question))
                         background_tasks.append(_tt)
                         questions_asked.add(detected_question)
-                        _signal_all_questions_done_if_complete()
                         if interview_context:
                             async with interview_context._lock:
                                 interview_context.questions_asked.add(detected_question)
