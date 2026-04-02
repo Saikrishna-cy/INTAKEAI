@@ -166,10 +166,12 @@ class EmbeddingMonitor:
             } if self.request_times else {}
         }
         
-        with open(filepath, "w") as f:
-            json.dump(export_data, f, indent=2)
-        
-        logger.info(f"Metrics exported to {filepath}")
+        try:
+            with open(filepath, "w") as f:
+                json.dump(export_data, f, indent=2)
+            logger.info(f"Metrics exported to {filepath}")
+        except Exception as e:
+            logger.error(f"[EmbeddingMonitor] Failed to export metrics to {filepath}: {e}")
     
     def _percentile(self, data: list, percentile: int) -> float:
         """Calculate percentile value."""
@@ -197,19 +199,40 @@ class EmbeddingMonitor:
 
 # Global monitor instance and its background task reference.
 # The task reference must be kept alive — a GC'd task is silently cancelled.
+# _monitor_lock prevents two concurrent callers from both seeing _monitor=None
+# and creating duplicate monitoring loops.
 _monitor = None
 _monitor_task = None
+_monitor_lock = asyncio.Lock()
+
+async def get_monitor_async() -> EmbeddingMonitor:
+    """Get or create global monitor instance (async, lock-protected)."""
+    global _monitor, _monitor_task
+    if _monitor is None:
+        async with _monitor_lock:
+            if _monitor is None:
+                _monitor = EmbeddingMonitor()
+                _monitor_task = asyncio.create_task(_monitor.start_monitoring_loop())
+                _monitor_task.add_done_callback(lambda t: (
+                    logger.warning(f"[EmbeddingMonitor] Monitoring loop ended unexpectedly: {t.exception()}")
+                    if not t.cancelled() and t.exception() else None
+                ))
+    return _monitor
 
 def get_monitor() -> EmbeddingMonitor:
-    """Get or create global monitor instance."""
+    """Get or create global monitor instance (sync, best-effort — prefer get_monitor_async in async contexts)."""
     global _monitor, _monitor_task
     if _monitor is None:
         _monitor = EmbeddingMonitor()
-        _monitor_task = asyncio.create_task(_monitor.start_monitoring_loop())
-        _monitor_task.add_done_callback(lambda t: (
-            logger.warning(f"[EmbeddingMonitor] Monitoring loop ended unexpectedly: {t.exception()}")
-            if not t.cancelled() and t.exception() else None
-        ))
+        try:
+            _monitor_task = asyncio.create_task(_monitor.start_monitoring_loop())
+            _monitor_task.add_done_callback(lambda t: (
+                logger.warning(f"[EmbeddingMonitor] Monitoring loop ended unexpectedly: {t.exception()}")
+                if not t.cancelled() and t.exception() else None
+            ))
+        except RuntimeError:
+            # No running event loop — monitoring task will be started later
+            logger.debug("[EmbeddingMonitor] No event loop running; monitoring task deferred")
     return _monitor
 
 

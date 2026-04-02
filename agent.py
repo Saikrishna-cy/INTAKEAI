@@ -81,6 +81,15 @@ for _noisy_logger in ("hpack", "httpcore", "httpcore.http2", "httpx"):
 # all skip-detection calls. Creating a new client per call leaks the underlying
 # httpx.AsyncClient (connection pool + file descriptors) because the caller
 # never closes the short-lived instance. One shared client avoids this entirely.
+# Default matcher thresholds — read once at module load so the per-utterance
+# hot path avoids repeated getenv/float conversion on every speech event.
+# initialize_matcher_async may override these in os.environ for a given interview
+# (language-pair-specific tuning), so the hot path still reads from os.environ
+# but falls back to these if the key is missing or malformed.
+_TH_EN_DEFAULT: float = float(os.getenv('QUESTION_MATCHER_THRESHOLD', '0.65'))
+_TH_NON_EN_DEFAULT: float = float(os.getenv('QUESTION_MATCHER_THRESHOLD_NON_EN', '0.56'))
+_SMART_SKIP_THRESHOLD_DEFAULT: float = float(os.getenv('SMART_SKIP_THRESHOLD', '0.45'))
+
 _SHARED_OPENAI_CLIENT: "_openai_sdk.AsyncOpenAI | None" = None
 
 def _get_shared_openai_client() -> "_openai_sdk.AsyncOpenAI | None":
@@ -458,8 +467,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         logger.error(f"[Startup] Failed to fetch study data for participant {participant_id}: {_fetch_exc}")
         try:
             await ctx.room.disconnect()
-        except Exception:
-            pass
+        except Exception as _disc_exc:
+            logger.warning(f"[Startup] Failed to disconnect room after fetch error: {_disc_exc}")
         return
     
     # Log concise summaries to avoid heavy log overhead on shared CPU
@@ -982,15 +991,17 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     return  # Exit early for fallback
 
                 # Matcher is ready - use normal processing
+                # Read thresholds directly — these may have been overridden by
+                # initialize_matcher_async based on language pair, so we read from
+                # os.environ to pick up those per-interview overrides.
                 from os import getenv
+                th_en = _TH_EN_DEFAULT
+                th_non_en = _TH_NON_EN_DEFAULT
                 try:
-                    th_en = float(getenv('QUESTION_MATCHER_THRESHOLD', '0.65'))
-                except Exception:
-                    th_en = 0.65
-                try:
-                    th_non_en = float(getenv('QUESTION_MATCHER_THRESHOLD_NON_EN', '0.56'))
-                except Exception:
-                    th_non_en = 0.56
+                    th_en = float(getenv('QUESTION_MATCHER_THRESHOLD', str(_TH_EN_DEFAULT)))
+                    th_non_en = float(getenv('QUESTION_MATCHER_THRESHOLD_NON_EN', str(_TH_NON_EN_DEFAULT)))
+                except (ValueError, TypeError):
+                    pass
                 is_english = (participant_lang or 'en').lower().startswith('en')
                 lang_threshold = th_en if is_english else th_non_en
 
@@ -1048,8 +1059,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                                 f"— recovering state tracking"
                             )
                             detected_question = recovery_q
-                    except Exception:
-                        pass
+                    except Exception as _rec_exc:
+                        logger.debug(f"[SmartSkip] Recovery check failed (non-fatal): {_rec_exc}")
 
                 # Let the loop breathe between heavy steps
                 await asyncio.sleep(0)
@@ -1062,7 +1073,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             is_follow_up = await asyncio.wrap_future(
                                 _THREAD_POOL.submit(matcher.is_follow_up_question, agent_text)
                             )
-                    except Exception:
+                    except Exception as _fu_exc:
+                        logger.debug(f"[QuestionTracker] Follow-up detection failed (non-fatal): {_fu_exc}")
                         is_follow_up = False
 
                 # Log when we detect a potential main question but don't match it
@@ -1279,9 +1291,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # ── Fallback: embedding similarity ──────────────────────
                 if not newly_answered and _matcher_ready and matcher is not None and hasattr(matcher, 'detect_answered_questions'):
                     try:
-                        smart_skip_threshold = float(getenv('SMART_SKIP_THRESHOLD', '0.45'))
-                    except Exception:
-                        smart_skip_threshold = 0.45
+                        smart_skip_threshold = float(getenv('SMART_SKIP_THRESHOLD', str(_SMART_SKIP_THRESHOLD_DEFAULT)))
+                    except (ValueError, TypeError):
+                        smart_skip_threshold = _SMART_SKIP_THRESHOLD_DEFAULT
                     _emb_result = await matcher.detect_answered_questions(
                         user_text,
                         exclude_indices=exclude_from_detection,
@@ -1593,8 +1605,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             # Always close the async client to release its HTTP connection pool
                             try:
                                 await _sb.aclose()
-                            except Exception:
-                                pass
+                            except Exception as _close_exc:
+                                logger.warning(f"[Cleanup] Failed to close Supabase async client: {_close_exc}")
                 except Exception as e:
                     logger.warning(f"[Cleanup] Sentiment persistence error: {e}")
 

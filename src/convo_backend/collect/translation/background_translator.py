@@ -15,6 +15,19 @@ from convo_backend.collect.translation.question_translator import get_translator
 
 logger = logging.getLogger("background-translator")
 
+# Module-level Supabase singleton — created once and reused by all service
+# instances so we never open more than one connection pool per process.
+_SHARED_SUPABASE = None
+
+def _get_supabase_singleton():
+    global _SHARED_SUPABASE
+    if _SHARED_SUPABASE is None:
+        url = os.getenv("SUPABASE_URL")
+        key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        if url and key:
+            _SHARED_SUPABASE = create_client(url, key)
+    return _SHARED_SUPABASE
+
 # Common languages for pre-translation (excluding Cantonese as per requirement)
 COMMON_LANGUAGES = ['en', 'fr', 'es', 'de', 'zh', 'nl']  # Added Dutch
 
@@ -26,16 +39,10 @@ class BackgroundTranslationService:
     
     def __init__(self):
         """Initialize the translation service."""
-        self.supabase = self._get_supabase_client()
+        self.supabase = _get_supabase_singleton()
         self.translator = None
         self._translation_queue = asyncio.Queue()
         self._is_running = False
-        
-    def _get_supabase_client(self):
-        """Get Supabase client with service role key."""
-        url = os.getenv("SUPABASE_URL")
-        service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        return create_client(url, service_role_key)
     
     async def translate_study_questions(
         self, 
