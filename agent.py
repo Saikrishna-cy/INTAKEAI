@@ -1532,6 +1532,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             cleanup_started = True  # Stop accepting events immediately
             cleanup_done = True
             logger.info("[Cleanup] Starting comprehensive cleanup sequence")
+            # Silence the LiveKit realtime logger before we start tearing down the
+            # WebSocket. When the room disconnects, OpenAI's S2S connection closes and
+            # LiveKit logs "OpenAI S2S connection closed unexpectedly" as ERROR on every
+            # interview. It is expected at shutdown and adds no actionable information.
+            logging.getLogger("livekit.plugins.openai.realtime").setLevel(logging.CRITICAL)
             
             try:
                 # Step 1: Finalize the last question's memory summary BEFORE cancelling
