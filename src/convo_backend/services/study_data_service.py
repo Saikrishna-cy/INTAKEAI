@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections import defaultdict
@@ -25,16 +26,19 @@ class StudyDataService:
 
     def __init__(self) -> None:
         self._supabase: Client | None = None
+        self._supabase_lock = asyncio.Lock()
 
-    def _get_supabase(self) -> Client:
+    async def _get_supabase(self) -> Client:
         if self._supabase is None:
-            url = os.environ["SUPABASE_URL"]
-            key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-            self._supabase = create_client(url, key)
+            async with self._supabase_lock:
+                if self._supabase is None:
+                    url = os.environ["SUPABASE_URL"]
+                    key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+                    self._supabase = create_client(url, key)
         return self._supabase
 
     async def get_participant_sentiment(self, participant_id: str) -> Dict[str, Any]:
-        supabase = self._get_supabase()
+        supabase = await self._get_supabase()
 
         agg_resp = (
             supabase.table("question_sentiment_aggregates")
@@ -96,7 +100,7 @@ class StudyDataService:
         }
 
     async def get_study_sentiment_summary(self, study_id: str) -> Dict[str, Any]:
-        supabase = self._get_supabase()
+        supabase = await self._get_supabase()
 
         resp = (
             supabase.table("question_sentiment_aggregates")
@@ -150,7 +154,7 @@ class StudyDataService:
         study_id: str,
         question_id: str,
     ) -> Dict[str, Any] | None:
-        supabase = self._get_supabase()
+        supabase = await self._get_supabase()
 
         resp = (
             supabase.table("studies_questions")
@@ -175,7 +179,7 @@ class StudyDataService:
         question_id: str,
         rules_payload: List[Dict[str, Any]],
     ) -> Dict[str, Any] | None:
-        supabase = self._get_supabase()
+        supabase = await self._get_supabase()
 
         check = (
             supabase.table("studies_questions")
@@ -203,7 +207,7 @@ class StudyDataService:
         }
 
     async def get_study_branching_rules(self, study_id: str) -> Dict[str, Any]:
-        supabase = self._get_supabase()
+        supabase = await self._get_supabase()
 
         resp = (
             supabase.table("studies_questions")

@@ -222,7 +222,11 @@ def get_semantic_matcher_enhanced(
             oldest_matcher = _MATCHER_CACHE[oldest_key]
 
             if isinstance(oldest_matcher, UniversalSemanticQuestionMatcher):
-                asyncio.create_task(_cleanup_universal_matcher(oldest_matcher))
+                _t = asyncio.create_task(_cleanup_universal_matcher(oldest_matcher))
+                _t.add_done_callback(lambda t: (
+                    logger.warning(f"[MatcherFactory] Cleanup task failed: {t.exception()}")
+                    if not t.cancelled() and t.exception() else None
+                ))
 
             del _MATCHER_CACHE[oldest_key]
             _ASYNC_INIT_LOCKS.pop(oldest_key, None)
@@ -257,7 +261,11 @@ def clear_cache() -> None:
     with _MATCHER_LOCK:
         for matcher in _MATCHER_CACHE.values():
             if isinstance(matcher, UniversalSemanticQuestionMatcher):
-                asyncio.create_task(_cleanup_universal_matcher(matcher))
+                _t = asyncio.create_task(_cleanup_universal_matcher(matcher))
+                _t.add_done_callback(lambda t: (
+                    logger.warning(f"[MatcherFactory] Cleanup task failed: {t.exception()}")
+                    if not t.cancelled() and t.exception() else None
+                ))
 
         _MATCHER_CACHE.clear()
         _ASYNC_INIT_LOCKS.clear()

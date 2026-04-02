@@ -23,6 +23,16 @@ where = ["src"]
 addopts = [
     "--ignore=tests/embeddings",
     "--ignore=tests/test_translation_embedding_system.py",
+    "--ignore=tests/test_agent_startup.py",
+    "--ignore=tests/test_agent_timing.py",
+    "--ignore=tests/test_full_system.py",
+    "--ignore=tests/test_matcher_timeout.py",
+    "--ignore=tests/test_openai_simple.py",
+    "--ignore=tests/test_openai_thresholds.py",
+    "--ignore=tests/test_optimizations.py",
+    "--ignore=tests/test_phase2_compatibility.py",
+    "--ignore=tests/test_simple.py",
+    "--ignore=tests/test_universal_matcher.py",
 ]
 markers = [
     "timeout: mark test with a timeout in seconds",

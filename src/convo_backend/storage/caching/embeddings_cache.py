@@ -4,12 +4,24 @@ from typing import List, Dict, Tuple
 import asyncio
 import logging
 
-from supabase import create_client
+from supabase import create_client, Client
 
 from ...embeddings.config import EmbeddingConfig
 from ...embeddings.factory import EmbeddingProviderFactory
 
 logger = logging.getLogger("embeddings-cache")
+
+# Shared Supabase client — reused across calls to avoid creating a new HTTP
+# connection pool on every embedding cache lookup.
+_SHARED_SUPABASE: "Client | None" = None
+
+def _get_supabase() -> Client:
+    global _SHARED_SUPABASE
+    if _SHARED_SUPABASE is None:
+        url = os.getenv("SUPABASE_URL")
+        key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        _SHARED_SUPABASE = create_client(url, key)
+    return _SHARED_SUPABASE
 
 
 def _checksum(text: str) -> str:
@@ -37,10 +49,7 @@ async def get_or_create_question_embeddings(
         config.openai_model_name if config.provider_type == "openai" else config.local_model_name
     )
 
-    # Prepare Supabase client
-    url = os.getenv("SUPABASE_URL")
-    service_role_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-    supabase = create_client(url, service_role_key)
+    supabase = _get_supabase()
 
     # Assemble IDs and checksums
     q_ids = []

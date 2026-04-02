@@ -11,6 +11,7 @@ import gc
 import signal
 import time
 import weakref
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch, PropertyMock
 from typing import List, Optional
@@ -355,30 +356,20 @@ class TestConcurrency:
             - No race conditions in multi-threaded environment
         """
         cleanup_count = 0
-        cleanup_lock = asyncio.Lock()
-        
-        async def thread_safe_cleanup():
+        cleanup_lock = threading.Lock()
+
+        def thread_safe_cleanup():
             nonlocal cleanup_count
-            async with cleanup_lock:
+            with cleanup_lock:
                 cleanup_count += 1
-                await asyncio.sleep(0.01)
-                
-        # Run cleanup from multiple threads
+                time.sleep(0.01)
+
+        # Run cleanup from multiple worker threads.
         with ThreadPoolExecutor(max_workers=5) as executor:
-            loop = asyncio.get_event_loop()
-            
-            futures = []
-            for _ in range(10):
-                future = loop.run_in_executor(
-                    executor,
-                    lambda: asyncio.run(thread_safe_cleanup())
-                )
-                futures.append(future)
-                
-            # Wait for all to complete
-            for future in futures:
-                await asyncio.wrap_future(future)
-                
+            loop = asyncio.get_running_loop()
+            futures = [loop.run_in_executor(executor, thread_safe_cleanup) for _ in range(10)]
+            await asyncio.gather(*futures)
+
         assert cleanup_count == 10, "All cleanup calls should complete"
         
     @pytest.mark.asyncio
@@ -431,8 +422,6 @@ class TestConcurrency:
                 time.sleep(0.01)
             threads_stopped.append(worker_id)
             
-        import threading
-        
         # Create stop events for threads
         stop_events = []
         threads = []

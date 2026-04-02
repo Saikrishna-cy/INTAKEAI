@@ -19,6 +19,15 @@ from convo_backend.embeddings.providers.base import EmbeddingProvider
 
 logger = logging.getLogger("universal-semantic-matcher")
 
+# Pre-allocated executor reused across all sync→async bridge calls.
+# Creating a new ThreadPoolExecutor per call spins up fresh threads each time
+# and doesn't reap them immediately, leaving short-lived thread pools scattered
+# in memory until GC runs. One shared executor avoids this entirely.
+import concurrent.futures as _futures
+_SYNC_BRIDGE_EXECUTOR = _futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="universal-matcher-bridge"
+)
+
 
 class UniversalSemanticQuestionMatcher:
     """
@@ -182,11 +191,9 @@ class UniversalSemanticQuestionMatcher:
             # No running loop, create one
             return asyncio.run(self.find_question_in_speech_async(agent_speech))
         
-        # Already in async context, run in thread
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(asyncio.run, self.find_question_in_speech_async(agent_speech))
-            return future.result()
+        # Already in async context, run in thread using the shared executor
+        future = _SYNC_BRIDGE_EXECUTOR.submit(asyncio.run, self.find_question_in_speech_async(agent_speech))
+        return future.result()
     
     async def find_question_in_speech_async(
         self,
@@ -388,10 +395,8 @@ class UniversalSemanticQuestionMatcher:
         except RuntimeError:
             return asyncio.run(self.get_debug_info_async(agent_speech))
         
-        import concurrent.futures
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(asyncio.run, self.get_debug_info_async(agent_speech))
-            return future.result()
+        future = _SYNC_BRIDGE_EXECUTOR.submit(asyncio.run, self.get_debug_info_async(agent_speech))
+        return future.result()
     
     async def get_debug_info_async(self, agent_speech: str) -> Dict:
         """Get detailed debugging information."""

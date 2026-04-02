@@ -198,3 +198,56 @@ async def test_generate_text_passes_response_format(monkeypatch) -> None:
     )
 
     assert captured["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.asyncio
+async def test_generate_text_uses_instance_scoped_client_cache(monkeypatch) -> None:
+    """
+    Provider instances should not share global client state, while each instance
+    still reuses its own client across calls.
+    """
+    create_calls = 0
+
+    class FakeCompletions:
+        async def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
+            )
+
+    class FakeChat:
+        def __init__(self):
+            self.completions = FakeCompletions()
+
+    class FakeClient:
+        def __init__(self, api_key=None):
+            nonlocal create_calls
+            create_calls += 1
+            self.api_key = api_key
+            self.chat = FakeChat()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "convo_backend.llm.providers.openai_text_provider.openai.AsyncOpenAI",
+        FakeClient,
+    )
+
+    provider_a = OpenAITextProvider()
+    provider_b = OpenAITextProvider()
+
+    await provider_a.generate_text(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gpt-4o-mini",
+        max_tokens=10,
+    )
+    await provider_a.generate_text(
+        messages=[{"role": "user", "content": "again"}],
+        model="gpt-4o-mini",
+        max_tokens=10,
+    )
+    await provider_b.generate_text(
+        messages=[{"role": "user", "content": "hi from b"}],
+        model="gpt-4o-mini",
+        max_tokens=10,
+    )
+
+    assert create_calls == 2

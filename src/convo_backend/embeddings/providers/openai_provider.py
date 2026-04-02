@@ -168,6 +168,14 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             logger.info(f"Initialized OpenAI embedding provider with model: {self.model_name}")
         except Exception as e:
             logger.error(f"Failed to initialize OpenAI embedding provider: {e}")
+            # Close the client if it was partially created to avoid leaking the
+            # underlying httpx connection pool.
+            if self.client is not None:
+                try:
+                    asyncio.get_event_loop().run_until_complete(self.client.close())
+                except Exception:
+                    pass
+                self.client = None
             raise
 
     async def embed_text(self, text: str) -> np.ndarray:

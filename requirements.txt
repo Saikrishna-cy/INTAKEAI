@@ -3,7 +3,7 @@
 livekit
 livekit-protocol
 livekit-agents<1.0.0
-livekit-plugins-openai
+livekit-plugins-openai<1.0.0
 python-dotenv>=1.0.1
 supabase>=2.11.0
 psutil>=5.9.0
@@ -29,6 +29,7 @@ psutil==7.2.2
 
 # testing
 httpx
+
 pytest-cov
 python-docx
 pdfminer.six
