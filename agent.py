@@ -1,4 +1,16 @@
 from __future__ import annotations
+# Force unbuffered output BEFORE any imports so subprocess logs appear in the
+# terminal immediately. Python buffers stdout in spawned subprocesses by default,
+# making the terminal look silent even though logs are being written.
+import os as _os
+_os.environ.setdefault("PYTHONUNBUFFERED", "1")
+import sys as _sys
+for _f in (_sys.stdout, _sys.stderr):
+    try:
+        _f.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+
 import time
 import os
 import logging
@@ -60,24 +72,18 @@ load_dotenv(dotenv_path=".env")                          # base config (.env)
 load_dotenv(dotenv_path=".env.local", override=True)     # local overrides if file exists
 _LOG_FILE = "/tmp/convo-agent.log"
 _log_fmt = "%(asctime)s - %(levelname)-4s %(name)s - %(message)s"
+import sys as _sys_log
+_stream_handler = logging.StreamHandler(_sys_log.stderr)  # stderr survives LiveKit's stdout capture
+_stream_handler.setFormatter(logging.Formatter(_log_fmt))
 logging.basicConfig(
     level=logging.INFO,
     format=_log_fmt,
     force=True,
     handlers=[
-        logging.StreamHandler(),                          # stdout (terminal)
-        logging.FileHandler(_LOG_FILE, mode="a"),         # file (readable by Claude)
+        _stream_handler,
+        logging.FileHandler(_LOG_FILE, mode="a"),         # file fallback
     ],
 )
-# Force line-buffered stdout so every log line appears in the terminal
-# immediately. Without this, Python buffers subprocess output and the
-# terminal appears silent even though logs are being written.
-import sys as _sys
-try:
-    _sys.stdout.reconfigure(line_buffering=True)
-    _sys.stderr.reconfigure(line_buffering=True)
-except Exception:
-    pass
 logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 
@@ -533,7 +539,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         turn_detection=openai.realtime.ServerVadOptions(
             threshold=0.5,
             prefix_padding_ms=300,
-            silence_duration_ms=1200
+            silence_duration_ms=int(os.getenv("VAD_SILENCE_MS", "700"))
         ),
         instructions=(
             prompt
