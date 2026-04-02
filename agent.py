@@ -15,6 +15,7 @@ import time
 import os
 import logging
 import asyncio
+import inspect
 import json
 import atexit
 import signal
@@ -588,7 +589,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # do NOT await it. Awaiting None raises TypeError which would be
                 # silently swallowed, masking whether the update succeeded.
                 if hasattr(session, 'session_update'):
-                    session.session_update(instructions=combined)
+                    update_result = session.session_update(instructions=combined)
+                    if inspect.isawaitable(update_result):
+                        await update_result
                     logger.debug("[Instructions] Session instructions queued via session_update")
                 elif hasattr(session, 'session') and hasattr(session.session, 'update'):
                     session.session.update(instructions=combined)
@@ -1420,9 +1423,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         )
                         try:
                             if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
-                                realtime_model.sessions[0].conversation.item.create(
+                                create_result = realtime_model.sessions[0].conversation.item.create(
                                     llm.ChatMessage(role="assistant", content=ack)
                                 )
+                                if inspect.isawaitable(create_result):
+                                    await create_result
                                 logger.info(
                                     f"[SmartSkip] Injected synthetic history item for Q{q_idx} "
                                     f"— backtracking prevention active"
@@ -2104,12 +2109,16 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
         if not len(getattr(realtime_model, 'sessions', [])) > 0:
             raise RuntimeError("No realtime sessions available to initialize conversation")
         session = realtime_model.sessions[0]
-        session.conversation.item.create(
+        create_result = session.conversation.item.create(
             llm.ChatMessage(
                 role="assistant",
                 content="Please begin the interaction with the user in a manner consistent with your instructions.",
             ))
-        session.response.create()
+        if inspect.isawaitable(create_result):
+            await create_result
+        response_result = session.response.create()
+        if inspect.isawaitable(response_result):
+            await response_result
     except Exception as e:
         logger.error(f"[Init] Failed to initialize conversation: {e}")
         await cleanup_agent_and_connections()
