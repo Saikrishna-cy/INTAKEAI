@@ -86,18 +86,19 @@ _stream_handler = logging.StreamHandler(_sys_log.stdout)
 _stream_handler.setFormatter(logging.Formatter(_log_fmt))
 _root_logger = logging.getLogger()
 if not _root_logger.handlers:
-    # Local/dev startup path: install default handlers.
+    # Local/dev startup path (no LogQueueHandler pre-installed by LiveKit).
+    # StreamHandler only — FileHandler is added in entrypoint() for the job
+    # subprocess only.  Adding FileHandler here would cause 2-4x duplication:
+    # the LiveKit worker architecture spawns multiple processes (main, watcher,
+    # job) each of which runs this module-level code, and the parent processes
+    # also receive child logs via IPC and re-emit them through their handlers.
     logging.basicConfig(
         level=logging.INFO,
         format=_log_fmt,
-        handlers=[
-            _stream_handler,
-            logging.FileHandler(_LOG_FILE, mode="a"),
-        ],
+        handlers=[_stream_handler],
     )
 else:
-    # Worker/LiveKit path: respect preinstalled handlers (e.g. LogQueueHandler)
-    # to avoid duplicate/triplicate log emission.
+    # Worker/LiveKit path: LogQueueHandler already installed by LiveKit IPC.
     _root_logger.setLevel(logging.INFO)
 
 # Terminal/backend visibility fail-safe: ensure at least one StreamHandler is
@@ -1346,6 +1347,45 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             detected_question = expected_next
                             transition_reason = "forward_jump_coercion"
 
+                            # Nudge the agent immediately to ask the correct question.
+                            # The agent's LLM output is already saying the wrong question;
+                            # cancel it and redirect to expected_next so the participant
+                            # doesn't experience a skipped question.
+                            _coerce_target = expected_next
+                            async def _coercion_nudge(_target=_coerce_target):
+                                await asyncio.sleep(0.5)
+                                try:
+                                    if not (realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0):
+                                        return
+                                    if _target <= len(questions):
+                                        _cn_text = questions[_target - 1].get('question', f'Question {_target}')
+                                    else:
+                                        _cn_dq_map = {
+                                            dq.get('_dynamic_index'): dq.get('question', '')
+                                            for dq in orchestrator.get_dynamic_questions()
+                                        }
+                                        _cn_text = _cn_dq_map.get(_target) or f'Question {_target}'
+                                    _cn_instr = await _push_llm_instructions()
+                                    _cn_extra = (
+                                        "\n\n## CRITICAL — override all other instructions\n"
+                                        f"You skipped Q{_target}. Do NOT continue with any other question. "
+                                        f"Do NOT acknowledge this correction. "
+                                        f"Your VERY FIRST words must be Q{_target}:\n"
+                                        f'"{_cn_text[:120]}"'
+                                    )
+                                    _cn_session = realtime_model.sessions[0]
+                                    _cn_result = _cn_session.response.create(
+                                        on_duplicate="cancel_existing",
+                                        instructions=_cn_instr + _cn_extra,
+                                    )
+                                    if inspect.isawaitable(_cn_result):
+                                        await _cn_result
+                                    logger.info(f"[QuestionTracker] Coercion nudge sent — redirected agent to Q{_target}")
+                                except Exception as _cn_exc:
+                                    logger.warning(f"[QuestionTracker] Coercion nudge failed (non-fatal): {_cn_exc}")
+                            _cn_task = asyncio.create_task(_coercion_nudge())
+                            background_tasks.append(_cn_task)
+
                 # Let the loop breathe between heavy steps
                 await asyncio.sleep(0)
 
@@ -1999,6 +2039,26 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         else:
                             q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
                         skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
+
+                    # Compute the next question the agent must ask to prevent forward jumps.
+                    # Without this, the LLM sees "skip Q4" and guesses Q5 is next, jumping
+                    # over Q2 and Q3 entirely.
+                    _all_skip_now = questions_answered_by_user | orchestrator.get_questions_to_skip()
+                    _next_q_after_skip = (_current_q_snapshot or 0) + 1
+                    while _next_q_after_skip in _all_skip_now:
+                        _next_q_after_skip += 1
+                    _next_total = len(questions) + len(orchestrator.get_dynamic_questions())
+                    if _next_q_after_skip <= _next_total:
+                        if _next_q_after_skip <= len(questions):
+                            _next_q_text = questions[_next_q_after_skip - 1].get('question', f'Question {_next_q_after_skip}')
+                        else:
+                            _next_q_text = _dq_text_map.get(_next_q_after_skip) or f'Question {_next_q_after_skip}'
+                        skip_lines.append(
+                            f"\nIMPORTANT: The NEXT question you must ask is Q{_next_q_after_skip}:\n"
+                            f'  "{_next_q_text[:120]}"\n'
+                            f"Ask it immediately after acknowledging the participant's answer. "
+                            f"Do NOT jump to any later question."
+                        )
                     skip_lines.append("---")
                     new_skip_block = "\n".join(skip_lines)
                     async with _skip_ctx_lock:
