@@ -1544,7 +1544,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             if len(_tokens) > 5:
                 return False
             _ack_phrases = {
-                "ok", "okay", "sure", "yep", "yeah", "yes", "no", "nah",
+                "ok", "okay", "sure",
                 "got it", "sounds good", "all good", "thank you", "thanks",
                 "thanks for clarifying", "alright", "fine", "cool",
                 "bye", "goodbye", "hi", "hello", "hey", "great", "nice",
@@ -1688,6 +1688,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             return
                         if answered_q not in questions_with_user_response:
                             return
+                        if all_questions_done_event.is_set():
+                            return  # All questions covered — interview ending, nudge not needed
 
                         _total_q = len(questions) + len(orchestrator.get_dynamic_questions())
                         _branch_skipped = orchestrator.get_questions_to_skip()
@@ -1813,7 +1815,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         _completeness >= _ANSWER_COMPLETENESS_MIN_DEFAULT
                         and _word_count >= 1
                         and not _is_low_content_ack(_stripped_user_text)
-                    )
+                    ) or _is_direct_short_answer(_stripped_user_text)
 
                     if _meaningful:
                         questions_with_user_response.add(_current_q_snapshot)
@@ -2766,6 +2768,25 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             "— keeping room open after completion"
                         )
                     break
+
+            # Post-loop finalization: if the while condition became false before the inner
+            # completion block ran (e.g. _all_asked_cycles==1 → continue → condition false),
+            # mark any answered-but-not-completed questions now so the summary is accurate.
+            if not cleanup_started:
+                _final_branch_skip = orchestrator.get_questions_to_skip()
+                for _q_num in sorted(questions_asked):
+                    if (
+                        _q_num not in questions_completed
+                        and (
+                            _q_num in questions_with_user_response
+                            or _q_num in questions_answered_by_user
+                            or _q_num in _final_branch_skip
+                        )
+                    ):
+                        logger.info(f"[QuestionTracker] Question {_q_num} completed (post-loop finalization)")
+                        await tracker.mark_question_completed(_q_num)
+                        async with _transition_lock:
+                            questions_completed.add(_q_num)
 
             # Final sync
             await tracker.sync_state()
