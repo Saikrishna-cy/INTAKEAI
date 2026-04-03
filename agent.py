@@ -1446,6 +1446,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 "ok", "okay", "sure", "yep", "yeah", "yes", "no", "nah",
                 "got it", "sounds good", "all good", "thank you", "thanks",
                 "thanks for clarifying", "alright", "fine", "cool",
+                "bye", "goodbye", "hi", "hello", "hey", "great", "nice",
+                "interesting", "i see", "i understand", "understood",
             }
             return _norm in _ack_phrases
 
@@ -1544,62 +1546,84 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             if current_question != answered_q:
                                 return
                             logger.info(f"[FlowGuard] SmartSkip retrigger for Q{answered_q} timed out (15s) — proceeding with nudge")
-                    # Retry a few times so we still nudge once the current response
-                    # naturally finishes, without force-cancelling it mid-turn.
-                    for _attempt in range(3):
-                        await asyncio.sleep(_NEXT_QUESTION_NUDGE_SEC_DEFAULT if _attempt == 0 else 0.7)
-                        if cleanup_started:
-                            return
-                        if current_question != answered_q:
+                    # Nudge the agent forward, then watch for the next speech event.
+                    # If the agent still doesn't transition (asks a follow-up instead),
+                    # fire another nudge cycle — up to _MAX_NUDGE_CYCLES total.
+                    _MAX_NUDGE_CYCLES = 3
+                    for _cycle in range(_MAX_NUDGE_CYCLES):
+                        # Initial delay before first nudge; shorter for re-nudges
+                        await asyncio.sleep(_NEXT_QUESTION_NUDGE_SEC_DEFAULT if _cycle == 0 else 1.8)
+                        if cleanup_started or current_question != answered_q:
                             return
                         if answered_q not in questions_with_user_response:
                             return
 
-                        _next_q = answered_q + 1
                         _total_q = len(questions) + len(orchestrator.get_dynamic_questions())
-                        if _next_q > _total_q:
-                            return
-
                         _branch_skipped = orchestrator.get_questions_to_skip()
-                        # Advance past any branch-skipped or smart-skipped questions
-                        # to find the actual next askable question.
+                        _next_q = answered_q + 1
+                        # Advance past branch-skipped and smart-skipped questions
                         while _next_q <= _total_q and (
                             _next_q in _branch_skipped or _next_q in questions_answered_by_user
                         ):
                             _next_q += 1
                         if _next_q > _total_q:
-                            return  # All remaining questions are skipped — nothing to nudge
+                            return  # All remaining questions skipped — nothing to nudge
+
+                        # Build instruction including the actual question text so the LLM
+                        # knows exactly which question to ask (prevents out-of-order asks)
+                        if _next_q <= len(questions):
+                            _q_text = questions[_next_q - 1].get('question', f'Question {_next_q}')
+                        else:
+                            _dq_map = {
+                                dq.get('_dynamic_index'): dq.get('question', '')
+                                for dq in orchestrator.get_dynamic_questions()
+                            }
+                            _q_text = _dq_map.get(_next_q) or f'Question {_next_q}'
 
                         logger.info(
-                            f"[FlowGuard] Q{answered_q} answered but no transition yet; nudging model to ask Q{_next_q}"
+                            f"[FlowGuard] Q{answered_q} answered, no transition yet "
+                            f"(cycle {_cycle + 1}/{_MAX_NUDGE_CYCLES}); nudging to ask Q{_next_q}"
                         )
                         _combined_instructions = await _push_llm_instructions()
                         _extra = (
                             "\n\n## Immediate turn directive\n"
-                            f"You just acknowledged the participant's answer to Q{answered_q}. "
-                            f"Now ask Q{_next_q} directly. Do not provide another acknowledgement-only turn."
+                            f"Q{answered_q} has been answered. Move on NOW and ask Q{_next_q}:\n"
+                            f"\"{_q_text[:120]}\"\n"
+                            f"Do not follow up on Q{answered_q} again."
                         )
 
-                        if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
-                            _session = realtime_model.sessions[0]
-                            # Use cancel_existing so the nudge interrupts any in-progress
-                            # acknowledgement and immediately asks the next question.
-                            # cancel_new caused attempts 1-2 to silently drop when the agent
-                            # was mid-acknowledgement, leaving a ~14s silence before Q was asked.
-                            _create_result = _session.response.create(
-                                on_duplicate="cancel_existing",
-                                instructions=_combined_instructions + _extra,
-                            )
-                            if inspect.isawaitable(_create_result):
-                                _create_result = await _create_result
-                            if _create_result is False:
-                                logger.info(
-                                    f"[FlowGuard] Nudge delayed for Q{answered_q} (attempt {_attempt + 1}/3): response already in progress"
-                                )
-                                continue
-                            logger.info(f"[FlowGuard] Nudge accepted for Q{answered_q} on attempt {_attempt + 1}/3")
+                        if not (realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0):
                             return
-                    logger.warning(f"[FlowGuard] Gave up nudging Q{answered_q} after 3 attempts")
+                        _session = realtime_model.sessions[0]
+                        _create_result = _session.response.create(
+                            on_duplicate="cancel_existing",
+                            instructions=_combined_instructions + _extra,
+                        )
+                        if inspect.isawaitable(_create_result):
+                            _create_result = await _create_result
+                        if _create_result is False:
+                            logger.info(f"[FlowGuard] Nudge cycle {_cycle + 1} blocked (active response) — retrying")
+                            continue
+                        logger.info(f"[FlowGuard] Nudge cycle {_cycle + 1} accepted for Q{answered_q}")
+
+                        # Wait for the agent's next speech event to see if it transitioned
+                        _speech_key = last_agent_speech_key
+                        for _tick in range(30):  # up to 15s
+                            await asyncio.sleep(0.5)
+                            if cleanup_started or current_question != answered_q:
+                                return  # Transitioned — done
+                            if last_agent_speech_key != _speech_key:
+                                await asyncio.sleep(0.3)
+                                if current_question != answered_q:
+                                    return  # Transitioned after speech
+                                # Agent spoke but still on same question — follow-up loop
+                                logger.info(
+                                    f"[FlowGuard] Agent still on Q{answered_q} after nudge cycle {_cycle + 1} "
+                                    f"— scheduling next cycle"
+                                )
+                                break  # Try next cycle
+                        # If no speech arrived within 15s, loop to next cycle anyway
+                    logger.warning(f"[FlowGuard] Gave up nudging Q{answered_q} after {_MAX_NUDGE_CYCLES} cycles")
                 except Exception as _nudge_exc:
                     logger.warning(f"[FlowGuard] Failed to nudge next question: {_nudge_exc}")
 
