@@ -1296,10 +1296,22 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # Recovery: if detection failed because the agent asked a smart-skipped
                 # question anyway (e.g., interrupt arrived too late), re-run the matcher
                 # without smart-skip exclusions so state advances to the correct question.
-                # Skip this recovery once the interview is complete — the closing speech
-                # can weakly match skipped questions via the relaxed threshold and create
-                # a bogus backward transition (e.g., Q5 → Q4 after all questions covered).
-                if detected_question is None and questions_answered_by_user and not closing_speech_event.is_set():
+                # Two guards prevent this running on the closing speech:
+                # 1. closing_speech_event is already set (happy path)
+                # 2. The speech itself matches closing patterns — checked inline here
+                #    because closing_speech_event is set LATER in this same handler
+                #    (closing pattern detection runs after this block), so it may not
+                #    be set yet even when the speech is clearly a farewell.
+                _recovery_lower = agent_text.lower()
+                _is_closing_speech = any(p in _recovery_lower for p in [
+                    "that concludes", "this concludes", "interview is complete",
+                    "thank you for your time", "thank you for participating",
+                    "thank you for taking", "that's all the questions",
+                    "those are all the questions", "we've covered all",
+                    "covers everything", "this conversation is complete",
+                    "that covers everything",
+                ])
+                if detected_question is None and questions_answered_by_user and not closing_speech_event.is_set() and not _is_closing_speech:
                     try:
                         recovery_excluded = questions_asked.copy()
                         recovery_q = await matcher.find_question_in_speech_async(
@@ -1632,10 +1644,13 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                         )
                         _combined_instructions = await _push_llm_instructions()
                         _extra = (
-                            "\n\n## Immediate turn directive\n"
-                            f"Q{answered_q} has been answered. Move on NOW and ask Q{_next_q}:\n"
-                            f"\"{_q_text[:120]}\"\n"
-                            f"Do not follow up on Q{answered_q} again."
+                            "\n\n## CRITICAL — override all other instructions\n"
+                            f"Q{answered_q} is complete. Do NOT acknowledge it. Do NOT say "
+                            f"'got it', 'thanks', 'great', or any transition phrase. "
+                            f"Do NOT reference anything from Q{answered_q}. "
+                            f"Your VERY FIRST words must be the next question. "
+                            f"Ask Q{_next_q} immediately:\n"
+                            f"\"{_q_text[:120]}\""
                         )
 
                         if not (realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0):
@@ -2403,12 +2418,22 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     all_questions_done_event = asyncio.Event()
 
     def _signal_all_questions_done_if_complete():
-        """Set all_questions_done_event if every question is now covered."""
+        """Set all_questions_done_event if every question is now covered.
+
+        A question counts as 'covered' if:
+          - the participant gave a meaningful answer (questions_with_user_response), OR
+          - it was smart-skipped / pre-answered (questions_answered_by_user), OR
+          - it was branch-skipped by the orchestrator, OR
+          - the agent already asked it AND has since moved on (questions_asked).
+            This handles the case where the participant gave a very short reply
+            (0-completeness) that doesn't meet the meaningful-answer threshold but
+            the agent accepted it and proceeded to the next question.
+        """
         if all_questions_done_event.is_set():
             return
         _bs = orchestrator.get_questions_to_skip()
         _total = len(questions) + len(orchestrator.get_dynamic_questions())
-        _covered = questions_with_user_response | questions_answered_by_user | _bs
+        _covered = questions_with_user_response | questions_answered_by_user | _bs | questions_asked
         if len(_covered) >= _total:
             logger.info("[QuestionTracker] All questions covered — signalling monitor immediately")
             all_questions_done_event.set()
@@ -2543,7 +2568,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             # preventing rapid back-to-back question-asking from causing a false early end.
             _all_asked_cycles = 0
 
-            while len(questions_with_user_response | questions_answered_by_user | _branch_skip_snapshot) < _total_q():
+            while len(questions_with_user_response | questions_answered_by_user | _branch_skip_snapshot | questions_asked) < _total_q():
                 # Refresh snapshot at the top of each new iteration
                 _branch_skip_snapshot = orchestrator.get_questions_to_skip()
 
@@ -2577,10 +2602,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     await cleanup_agent_and_connections(reason="monitor_timeout")
                     break
 
-                # Check if all questions have been addressed by participant response,
-                # smart-skip, or branch-skip (not merely "asked by agent").
+                # Check if all questions have been addressed — a question counts as
+                # covered if it has a meaningful answer, was smart/branch-skipped,
+                # or was asked by the agent (even with a thin reply).
                 # Require 2 consecutive cycles to avoid premature completion.
-                if len(questions_with_user_response | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
+                _covered_q = questions_with_user_response | questions_answered_by_user | _branch_skip_snapshot | questions_asked
+                if len(_covered_q) >= _total_q():
                     _all_asked_cycles += 1
                     if _all_asked_cycles < 2:
                         logger.info(f"[QuestionTracker] All questions covered — confirming in 0.5s ({_all_asked_cycles}/2)")
@@ -2590,7 +2617,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     _all_asked_cycles = 0
                     all_questions_done_event.clear()  # Reset so it can fire again if state changes
 
-                if len(questions_with_user_response | questions_answered_by_user | _branch_skip_snapshot) >= _total_q():
+                if len(_covered_q) >= _total_q():
                     # Wait for the agent to deliver the closing message.
                     # closing_speech_event is set by on_agent_speech_committed when it
                     # detects conclusion/thank-you patterns. We fall back to a 12-second
