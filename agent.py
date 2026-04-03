@@ -1366,45 +1366,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             )
                             detected_question = expected_next
                             transition_reason = "forward_jump_coercion"
-
-                            # Nudge the agent immediately to ask the correct question.
-                            # The agent's LLM output is already saying the wrong question;
-                            # cancel it and redirect to expected_next so the participant
-                            # doesn't experience a skipped question.
-                            _coerce_target = expected_next
-                            async def _coercion_nudge(_target=_coerce_target):
-                                await asyncio.sleep(0.5)
-                                try:
-                                    if not (realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0):
-                                        return
-                                    if _target <= len(questions):
-                                        _cn_text = questions[_target - 1].get('question', f'Question {_target}')
-                                    else:
-                                        _cn_dq_map = {
-                                            dq.get('_dynamic_index'): dq.get('question', '')
-                                            for dq in orchestrator.get_dynamic_questions()
-                                        }
-                                        _cn_text = _cn_dq_map.get(_target) or f'Question {_target}'
-                                    _cn_instr = await _push_llm_instructions()
-                                    _cn_extra = (
-                                        "\n\n## CRITICAL — override all other instructions\n"
-                                        f"You skipped Q{_target}. Do NOT continue with any other question. "
-                                        f"Do NOT acknowledge this correction. "
-                                        f"Your VERY FIRST words must be Q{_target}:\n"
-                                        f'"{_cn_text[:120]}"'
-                                    )
-                                    _cn_session = realtime_model.sessions[0]
-                                    _cn_result = _cn_session.response.create(
-                                        on_duplicate="cancel_existing",
-                                        instructions=_cn_instr + _cn_extra,
-                                    )
-                                    if inspect.isawaitable(_cn_result):
-                                        await _cn_result
-                                    logger.info(f"[QuestionTracker] Coercion nudge sent — redirected agent to Q{_target}")
-                                except Exception as _cn_exc:
-                                    logger.warning(f"[QuestionTracker] Coercion nudge failed (non-fatal): {_cn_exc}")
-                            _cn_task = asyncio.create_task(_coercion_nudge())
-                            background_tasks.append(_cn_task)
+                            # NOTE: no runtime nudge here — speech is already committed
+                            # (agent already spoke the wrong question to the participant).
+                            # Sending a response.create after committed speech causes two
+                            # questions to play back-to-back (overlapping questions).
+                            # The state coercion above is enough: it keeps the tracker on
+                            # expected_next so FlowGuard and SmartSkip remain in sync.
 
                 # Let the loop breathe between heavy steps
                 await asyncio.sleep(0)
