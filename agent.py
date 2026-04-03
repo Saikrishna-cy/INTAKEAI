@@ -185,7 +185,7 @@ _SMART_SKIP_ENGINE_WAIT_SEC_DEFAULT: float = float(os.getenv("SMART_SKIP_ENGINE_
 _SMART_SKIP_ENABLED_DEFAULT: bool = os.getenv("SMART_SKIP_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 _AUTO_DISCONNECT_ON_COMPLETE_DEFAULT: bool = os.getenv("AUTO_DISCONNECT_ON_COMPLETE", "true").strip().lower() in {"1", "true", "yes", "on"}
 try:
-    _USER_SPEECH_MIN_CHARS_DEFAULT: int = max(1, int(os.getenv("USER_SPEECH_MIN_CHARS", "3")))
+    _USER_SPEECH_MIN_CHARS_DEFAULT: int = max(1, int(os.getenv("USER_SPEECH_MIN_CHARS", "2")))
 except ValueError:
     _USER_SPEECH_MIN_CHARS_DEFAULT = 3
 try:
@@ -1664,6 +1664,8 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                                 await asyncio.sleep(0.5)
                                 if cleanup_started or current_question != answered_q:
                                     return  # Naturally transitioned — done
+                                if all_questions_done_event.is_set():
+                                    return  # Interview complete — no nudge needed
                                 if last_agent_speech_key != _pre_nudge_speech_key:
                                     # Agent committed new speech — give question-detector 0.6s
                                     await asyncio.sleep(0.6)
@@ -2062,7 +2064,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             )
 
                     # Update session instructions (belt-and-suspenders alongside history injection)
-                    skip_lines = [
+                    # Persistent part: skip list only — no "NEXT question" pointer here because
+                    # that pointer becomes stale after 1-2 questions and causes the LLM to
+                    # discard the whole skip block as "outdated instructions" by the time the
+                    # skipped question is reached.
+                    _persistent_skip_lines = [
                         "\n\n---",
                         "## Smart Skip — Already Answered by Participant",
                         "The participant already addressed the following question(s) in an earlier response.",
@@ -2073,29 +2079,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             q_text = questions[q_idx - 1].get('question', f'Question {q_idx}')
                         else:
                             q_text = _dq_text_map.get(q_idx) or f'Question {q_idx}'
-                        skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
-
-                    # Compute the next question the agent must ask to prevent forward jumps.
-                    # Without this, the LLM sees "skip Q4" and guesses Q5 is next, jumping
-                    # over Q2 and Q3 entirely.
-                    _all_skip_now = questions_answered_by_user | orchestrator.get_questions_to_skip()
-                    _next_q_after_skip = (_current_q_snapshot or 0) + 1
-                    while _next_q_after_skip in _all_skip_now:
-                        _next_q_after_skip += 1
-                    _next_total = len(questions) + len(orchestrator.get_dynamic_questions())
-                    if _next_q_after_skip <= _next_total:
-                        if _next_q_after_skip <= len(questions):
-                            _next_q_text = questions[_next_q_after_skip - 1].get('question', f'Question {_next_q_after_skip}')
-                        else:
-                            _next_q_text = _dq_text_map.get(_next_q_after_skip) or f'Question {_next_q_after_skip}'
-                        skip_lines.append(
-                            f"\nIMPORTANT: The NEXT question you must ask is Q{_next_q_after_skip}:\n"
-                            f'  "{_next_q_text[:120]}"\n'
-                            f"Ask it immediately after acknowledging the participant's answer. "
-                            f"Do NOT jump to any later question."
-                        )
-                    skip_lines.append("---")
-                    new_skip_block = "\n".join(skip_lines)
+                        _persistent_skip_lines.append(f'  - Q{q_idx}: "{q_text[:80]}" — already covered, skip it.')
+                    _persistent_skip_lines.append("---")
+                    new_skip_block = "\n".join(_persistent_skip_lines)
                     async with _skip_ctx_lock:
                         _skip_ctx_string += new_skip_block
                         if len(_skip_ctx_string) > _MAX_SKIP_CTX_CHARS:
@@ -2108,7 +2094,31 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             else:
                                 _skip_ctx_string = "\n\n---".join(skip_blocks)
 
+                    # One-shot "NEXT question" directive — appended only to the retrigger
+                    # response.create() call, not to the persistent _skip_ctx_string, so it
+                    # cannot become stale. Prevents the LLM from jumping over Q2/Q3 when told
+                    # to skip Q4.
+                    _all_skip_now = questions_answered_by_user | orchestrator.get_questions_to_skip()
+                    _next_q_after_skip = (_current_q_snapshot or 0) + 1
+                    while _next_q_after_skip in _all_skip_now:
+                        _next_q_after_skip += 1
+                    _next_total = len(questions) + len(orchestrator.get_dynamic_questions())
+                    _next_q_directive = ""
+                    if _next_q_after_skip <= _next_total:
+                        if _next_q_after_skip <= len(questions):
+                            _next_q_text = questions[_next_q_after_skip - 1].get('question', f'Question {_next_q_after_skip}')
+                        else:
+                            _next_q_text = _dq_text_map.get(_next_q_after_skip) or f'Question {_next_q_after_skip}'
+                        _next_q_directive = (
+                            f"\n\nIMPORTANT: The NEXT question you must ask is Q{_next_q_after_skip}:\n"
+                            f'  "{_next_q_text[:120]}"\n'
+                            f"Ask it immediately after acknowledging the participant's answer. "
+                            f"Do NOT jump to any later question."
+                        )
+
                     _retrigger_instructions = await _push_llm_instructions()
+                    if _next_q_directive:
+                        _retrigger_instructions = _retrigger_instructions + _next_q_directive
 
                     # Retrigger agent reply — pass skip instructions DIRECTLY into the
                     # response.create() call so they apply to THIS response immediately,
