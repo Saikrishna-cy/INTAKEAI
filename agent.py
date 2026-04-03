@@ -488,9 +488,16 @@ async def entrypoint(ctx: JobContext):
         for _h in list(_handlers):
             if _h not in _queue_handlers:
                 _root.removeHandler(_h)
+        # Re-add a FileHandler so /tmp/convo-agent.log is always written locally.
+        # The queue handler forwards to the parent process (Render stdout); the file
+        # handler is for local tail -f debugging. They write to different destinations
+        # so there is no duplication.
+        _file_handler = logging.FileHandler(_LOG_FILE, mode="a")
+        _file_handler.setFormatter(logging.Formatter(_log_fmt))
+        _root.addHandler(_file_handler)
         logger.info(
-            f"[Logging] Normalized to queue-only handlers: kept={len(_queue_handlers)} "
-            f"removed={len(_handlers) - len(_queue_handlers)}"
+            f"[Logging] Normalized to queue+file handlers: kept={len(_queue_handlers)} "
+            f"removed={len(_handlers) - len(_queue_handlers)} log_file={_LOG_FILE}"
         )
     else:
         # Local non-queue path: ensure at least one stream handler exists.
