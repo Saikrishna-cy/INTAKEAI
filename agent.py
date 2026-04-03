@@ -1561,8 +1561,14 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             return
 
                         _branch_skipped = orchestrator.get_questions_to_skip()
-                        if _next_q in _branch_skipped or _next_q in questions_answered_by_user:
-                            return
+                        # Advance past any branch-skipped or smart-skipped questions
+                        # to find the actual next askable question.
+                        while _next_q <= _total_q and (
+                            _next_q in _branch_skipped or _next_q in questions_answered_by_user
+                        ):
+                            _next_q += 1
+                        if _next_q > _total_q:
+                            return  # All remaining questions are skipped — nothing to nudge
 
                         logger.info(
                             f"[FlowGuard] Q{answered_q} answered but no transition yet; nudging model to ask Q{_next_q}"
@@ -1647,7 +1653,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
                     _meaningful = (
                         _completeness >= _ANSWER_COMPLETENESS_MIN_DEFAULT
-                        and _word_count >= 2
+                        and _word_count >= 1
                         and not _is_low_content_ack(_stripped_user_text)
                     )
 
