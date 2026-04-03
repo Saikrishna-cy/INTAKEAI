@@ -109,6 +109,13 @@ logger = logging.getLogger("convo-agent-worker")
 logger.setLevel(logging.INFO)
 logger.propagate = True
 
+# Thread-safe in-process guard against duplicate entrypoint() calls for the
+# same room (handles both asyncio coroutine and thread executor modes).
+# flock handles cross-process duplicates but NOT same-process re-locks on macOS.
+import threading as _threading
+_active_rooms_lock = _threading.Lock()
+_active_rooms: set = set()
+
 class _BurstDuplicateFilter(logging.Filter):
     """Drop identical log records emitted in a tight burst window."""
 
@@ -467,6 +474,22 @@ class QuestionTracker:
 # See the on_agent_speech_committed handler in the entrypoint function
 
 async def entrypoint(ctx: JobContext):
+    # In-process duplicate guard — MUST be the very first check, before any logging
+    # normalization or connect.  On macOS, flock(LOCK_EX|LOCK_NB) allows the same OS
+    # process to re-lock the same file (BSD semantics), so a second coroutine or thread
+    # in the same process can pass the flock check.  This set-based guard is atomic in
+    # asyncio (no await between check and add) and uses a threading.Lock for thread
+    # executor safety.
+    _room_name_for_guard = ctx.room.name
+    with _active_rooms_lock:
+        if _room_name_for_guard in _active_rooms:
+            logger.warning(
+                f"[Entrypoint] Room {_room_name_for_guard!r} is already being handled "
+                f"in this process — exiting duplicate entrypoint"
+            )
+            return
+        _active_rooms.add(_room_name_for_guard)
+
     # NOTE: Do NOT call logging.basicConfig(force=True) here.
     # livekit-agents installs a LogQueueHandler on the root logger before calling this
     # entrypoint (see livekit/agents/ipc/proc_client.py:initialize_logger). That handler
@@ -486,29 +509,22 @@ async def entrypoint(ctx: JobContext):
         f"queue={len(_queue_handlers)} handlers={_handler_names}"
     )
     if _queue_handlers:
+        # Job subprocess: keep ONLY the LogQueueHandler that forwards logs to the
+        # parent (worker manager) process via IPC.  The parent process has a
+        # FileHandler added at startup (see __main__ block below), so it writes all
+        # IPC-forwarded records to /tmp/convo-agent.log there — one write per event.
+        # Adding a FileHandler HERE causes 2x writes: once from the job subprocess
+        # FileHandler and again when the parent re-emits the IPC-forwarded record
+        # through its own FileHandler.  Keeping queue-only eliminates the duplicate.
         for _h in list(_handlers):
             if _h not in _queue_handlers:
                 _root.removeHandler(_h)
-        # Re-add a FileHandler so /tmp/convo-agent.log is always written locally.
-        # Guard: only add if no FileHandler for this path already exists (prevents
-        # double-writes when two processes share the same log file or normalization
-        # runs more than once in a process).
-        _abs_log = os.path.abspath(_LOG_FILE)
-        _already_has_fh = any(
-            isinstance(_h2, logging.FileHandler)
-            and os.path.abspath(getattr(_h2, "baseFilename", "")) == _abs_log
-            for _h2 in _root.handlers
-        )
-        if not _already_has_fh:
-            _file_handler = logging.FileHandler(_LOG_FILE, mode="a")
-            _file_handler.setFormatter(logging.Formatter(_log_fmt))
-            _root.addHandler(_file_handler)
         logger.info(
-            f"[Logging] Normalized to queue+file handlers: kept={len(_queue_handlers)} "
-            f"removed={len(_handlers) - len(_queue_handlers)} log_file={_LOG_FILE}"
+            f"[Logging] Normalized to queue-only handlers: kept={len(_queue_handlers)} "
+            f"removed={len(_handlers) - len(_queue_handlers)} (file written by parent process)"
         )
     else:
-        # Local non-queue path: ensure at least one stream handler exists.
+        # Local non-queue path (dev/direct run): ensure at least one stream handler exists.
         _has_stream = any(isinstance(h, logging.StreamHandler) for h in _handlers)
         if not _has_stream:
             _fallback_stream = logging.StreamHandler(_sys_log.stdout)
@@ -666,6 +682,10 @@ async def entrypoint(ctx: JobContext):
                 entrypoint_cleanup_done = True
 
     logger.info("agent started")
+
+    # Release in-process room guard so the slot is available for a fresh session.
+    with _active_rooms_lock:
+        _active_rooms.discard(_room_name_for_guard)
 
     # Release room lock when the interview ends so the lock file is cleaned up.
     if _room_lock_file:
@@ -1535,8 +1555,11 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             _norm = " ".join((_text or "").strip().casefold().split())
             if not _norm:
                 return True
-            _tokens = _norm.split()
-            if re.search(r"\d", _norm):
+            # Strip punctuation so "thank you." and "okay!" match the same as "thank you"/"okay"
+            _norm_clean = re.sub(r"[^\w\s]", " ", _norm)
+            _norm_clean = " ".join(_norm_clean.split())
+            _tokens = _norm_clean.split() if _norm_clean else _norm.split()
+            if re.search(r"\d", _norm_clean):
                 return False
             if len(_tokens) > 5:
                 return False
@@ -1547,7 +1570,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 "bye", "goodbye", "hi", "hello", "hey", "great", "nice",
                 "interesting", "i see", "i understand", "understood",
             }
-            return _norm in _ack_phrases
+            return _norm_clean in _ack_phrases or _norm in _ack_phrases
 
         def _is_direct_short_answer(_text: str) -> bool:
             """Short but valid content answers (common in interviews)."""
@@ -2778,6 +2801,19 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
 
 if __name__ == "__main__":
+    # Add FileHandler to the parent (worker-manager) process root logger ONCE.
+    # In LiveKit subprocess mode, job subprocesses forward logs via IPC to this
+    # process, which writes them here — eliminating the per-subprocess FileHandler
+    # that caused 2x duplication in /tmp/convo-agent.log.
+    _startup_abs_log = os.path.abspath(_LOG_FILE)
+    if not any(
+        isinstance(_h, logging.FileHandler)
+        and os.path.abspath(getattr(_h, "baseFilename", "")) == _startup_abs_log
+        for _h in logging.getLogger().handlers
+    ):
+        _startup_fh = logging.FileHandler(_LOG_FILE, mode="a")
+        _startup_fh.setFormatter(logging.Formatter(_log_fmt))
+        logging.getLogger().addHandler(_startup_fh)
     logger.info("[Startup] Convo backend worker booting (mode=dev/cli). Waiting for LiveKit job dispatch...")
     cli.run_app(
         WorkerOptions(
