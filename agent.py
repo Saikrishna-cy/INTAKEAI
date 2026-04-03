@@ -481,14 +481,39 @@ async def entrypoint(ctx: JobContext):
     # asyncio (no await between check and add) and uses a threading.Lock for thread
     # executor safety.
     _room_name_for_guard = ctx.room.name
+
+    # ── Guard 1: In-process (same asyncio loop or thread executor) ────────────
     with _active_rooms_lock:
         if _room_name_for_guard in _active_rooms:
             logger.warning(
-                f"[Entrypoint] Room {_room_name_for_guard!r} is already being handled "
-                f"in this process — exiting duplicate entrypoint"
+                f"[Entrypoint] Room {_room_name_for_guard!r} already handled in this "
+                f"process — exiting duplicate entrypoint"
             )
             return
         _active_rooms.add(_room_name_for_guard)
+
+    # ── Guard 2: Cross-process (two OS processes dispatched for same room) ────
+    # MUST run before logging normalization so a losing process exits before it
+    # adds a FileHandler and causes 2x writes to /tmp/convo-agent.log.
+    # On macOS flock(LOCK_EX|LOCK_NB) may allow same-process re-lock (BSD
+    # semantics) — Guard 1 above handles that case.
+    import fcntl as _fcntl
+    _room_lock_path = f"/tmp/convo-room-{_room_name_for_guard[-60:].replace('/', '_')}.lock"
+    _room_lock_file = None
+    try:
+        _room_lock_file = open(_room_lock_path, "a")   # 'a' avoids truncation race
+        _fcntl.flock(_room_lock_file, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        logger.info(f"[Entrypoint] Room lock acquired: {_room_lock_path}")
+    except OSError:
+        logger.warning(
+            f"[Entrypoint] Another process already handling room {_room_name_for_guard} "
+            f"— exiting duplicate"
+        )
+        if _room_lock_file:
+            _room_lock_file.close()
+        with _active_rooms_lock:
+            _active_rooms.discard(_room_name_for_guard)
+        return
 
     # NOTE: Do NOT call logging.basicConfig(force=True) here.
     # livekit-agents installs a LogQueueHandler on the root logger before calling this
@@ -564,25 +589,6 @@ async def entrypoint(ctx: JobContext):
     # Ensure heavy models are preloaded without blocking LiveKit's event loop
     await warmup_models()
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-
-    # Duplicate-agent guard: if another process is already handling this exact room
-    # (e.g. LiveKit dispatched the job twice, or two workers are running), the second
-    # process must exit immediately. We use a per-room non-blocking exclusive file lock.
-    import fcntl as _fcntl
-    _room_lock_path = f"/tmp/convo-room-{ctx.room.name[-60:].replace('/', '_')}.lock"
-    _room_lock_file = None
-    try:
-        _room_lock_file = open(_room_lock_path, "w")
-        _fcntl.flock(_room_lock_file, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-        logger.info(f"[Entrypoint] Room lock acquired: {_room_lock_path}")
-    except OSError:
-        logger.warning(
-            f"[Entrypoint] Another process is already handling room {ctx.room.name} "
-            f"— exiting duplicate agent to prevent interview interference"
-        )
-        if _room_lock_file:
-            _room_lock_file.close()
-        return
 
     # Track if we need to cleanup at the entrypoint level
     entrypoint_cleanup_done = False
