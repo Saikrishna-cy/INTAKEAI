@@ -1253,7 +1253,10 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 # Recovery: if detection failed because the agent asked a smart-skipped
                 # question anyway (e.g., interrupt arrived too late), re-run the matcher
                 # without smart-skip exclusions so state advances to the correct question.
-                if detected_question is None and questions_answered_by_user:
+                # Skip this recovery once the interview is complete — the closing speech
+                # can weakly match skipped questions via the relaxed threshold and create
+                # a bogus backward transition (e.g., Q5 → Q4 after all questions covered).
+                if detected_question is None and questions_answered_by_user and not closing_speech_event.is_set():
                     try:
                         recovery_excluded = questions_asked.copy()
                         recovery_q = await matcher.find_question_in_speech_async(
