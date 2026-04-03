@@ -625,9 +625,10 @@ async def entrypoint(ctx: JobContext):
             logger.error(f"[Entrypoint] Error in multimodal agent: {e}")
             raise
         finally:
-            # Ensure cleanup happens at entrypoint level too
+            # run_multimodal_agent returns after starting background tasks;
+            # the interview continues via event handlers and the monitor task.
             if not entrypoint_cleanup_done:
-                logger.info("[Entrypoint] Ensuring final cleanup")
+                logger.info("[Entrypoint] Agent setup complete — interview running via background tasks")
                 entrypoint_cleanup_done = True
 
     logger.info("agent started")
@@ -1018,6 +1019,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
     # Per-question flow guard so we only schedule one "ask next question" nudge
     # if the model gets stuck in acknowledgement-only replies.
     nudge_scheduled_for_question = set()
+    # Questions where SmartSkip already fired a retrigger — FlowGuard must not
+    # issue a competing response.create() on the same question.
+    smart_skip_retriggered_for_question: set = set()
     last_agent_speech = ""
     last_agent_speech_key = ""
     questions_answered_by_user = set()  # Smart Skip — questions the user pre-answered
@@ -1338,8 +1342,21 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     ]
                     _lower = agent_text.lower()
                     if any(p in _lower for p in _closing_patterns):
-                        logger.info("[QuestionTracker] Closing speech detected — signalling monitor")
-                        closing_speech_event.set()
+                        # Only signal completion if the interview is actually near the end.
+                        # Acknowledging mid-interview can match closing patterns accidentally
+                        # (e.g. "we've covered all your feedback on Q3") causing the monitor
+                        # to proceed before Q5 is asked.
+                        _bs_snap = orchestrator.get_questions_to_skip() if orchestrator else set()
+                        _covered_now = len(questions_with_user_response | questions_answered_by_user | _bs_snap)
+                        _total_now = len(questions) + len(orchestrator.get_dynamic_questions() if orchestrator else [])
+                        if _covered_now >= max(1, _total_now - 1):
+                            logger.info("[QuestionTracker] Closing speech detected — signalling monitor")
+                            closing_speech_event.set()
+                        else:
+                            logger.debug(
+                                f"[QuestionTracker] Closing pattern matched mid-interview "
+                                f"({_covered_now}/{_total_now} covered) — ignoring"
+                            )
                 # ─────────────────────────────────────────────────────────────
 
             except Exception as e:
@@ -1497,6 +1514,22 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             async def _nudge_next_question_if_stuck(answered_q: int) -> None:
                 """If the model stays on the same question after an answer, nudge it forward."""
                 try:
+                    # SmartSkip already issued a response.create() for this question.
+                    # Give it a 12-second window to actually transition — if the agent
+                    # successfully moves to the next question we bail; if it's still
+                    # stuck (e.g. produced a follow-up instead of Q2), fall through
+                    # and nudge anyway.
+                    if answered_q in smart_skip_retriggered_for_question:
+                        await asyncio.sleep(12.0)
+                        if cleanup_started:
+                            return
+                        if current_question != answered_q:
+                            logger.debug(f"[FlowGuard] SmartSkip successfully transitioned Q{answered_q} — nudge not needed")
+                            return
+                        logger.info(
+                            f"[FlowGuard] SmartSkip retrigger for Q{answered_q} didn't transition after 12s "
+                            f"— proceeding with nudge"
+                        )
                     # Retry a few times so we still nudge once the current response
                     # naturally finishes, without force-cancelling it mid-turn.
                     for _attempt in range(3):
@@ -1529,8 +1562,12 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
                         if realtime_model and len(getattr(realtime_model, 'sessions', [])) > 0:
                             _session = realtime_model.sessions[0]
+                            # Use cancel_existing so the nudge interrupts any in-progress
+                            # acknowledgement and immediately asks the next question.
+                            # cancel_new caused attempts 1-2 to silently drop when the agent
+                            # was mid-acknowledgement, leaving a ~14s silence before Q was asked.
                             _create_result = _session.response.create(
-                                on_duplicate="cancel_new",
+                                on_duplicate="cancel_existing",
                                 instructions=_combined_instructions + _extra,
                             )
                             if inspect.isawaitable(_create_result):
@@ -1639,7 +1676,7 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
         async def _detect_answered_questions():
             """Check if user's response implicitly answers any upcoming questions."""
-            nonlocal questions_answered_by_user, matcher, _skip_ctx_string
+            nonlocal questions_answered_by_user, matcher, _skip_ctx_string, smart_skip_retriggered_for_question
             try:
                 logger.info(f"[SmartSkip] Detection task started for Q{_current_q_snapshot} utterance ({len(user_text)} chars)")
                 # Check matcher readiness WITHOUT blocking — just snapshot current state.
@@ -1893,6 +1930,9 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                             else:
                                 multimodal_agent.generate_reply(on_duplicate="cancel_existing")
                                 logger.info("[SmartSkip] Retriggered agent reply (no session for embedded instructions)")
+                            # Mark this question so FlowGuard does not fire a competing nudge
+                            if _current_q_snapshot is not None:
+                                smart_skip_retriggered_for_question.add(_current_q_snapshot)
                         except Exception as _intr_exc:
                             logger.warning(f"[SmartSkip] Retrigger failed: {_intr_exc}")
 
