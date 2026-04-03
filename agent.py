@@ -509,19 +509,26 @@ async def entrypoint(ctx: JobContext):
         f"queue={len(_queue_handlers)} handlers={_handler_names}"
     )
     if _queue_handlers:
-        # Job subprocess: keep ONLY the LogQueueHandler that forwards logs to the
-        # parent (worker manager) process via IPC.  The parent process has a
-        # FileHandler added at startup (see __main__ block below), so it writes all
-        # IPC-forwarded records to /tmp/convo-agent.log there — one write per event.
-        # Adding a FileHandler HERE causes 2x writes: once from the job subprocess
-        # FileHandler and again when the parent re-emits the IPC-forwarded record
-        # through its own FileHandler.  Keeping queue-only eliminates the duplicate.
+        # Job subprocess path: strip non-queue handlers, then add ONE FileHandler.
+        # The in-process room guard (above) ensures only one entrypoint() runs per
+        # room in this process, so only one FileHandler is ever added here.
+        # (The parent worker-manager process has only StreamHandler → no IPC duplication.)
         for _h in list(_handlers):
             if _h not in _queue_handlers:
                 _root.removeHandler(_h)
+        _abs_log = os.path.abspath(_LOG_FILE)
+        _already_has_fh = any(
+            isinstance(_h2, logging.FileHandler)
+            and os.path.abspath(getattr(_h2, "baseFilename", "")) == _abs_log
+            for _h2 in _root.handlers
+        )
+        if not _already_has_fh:
+            _file_handler = logging.FileHandler(_LOG_FILE, mode="a")
+            _file_handler.setFormatter(logging.Formatter(_log_fmt))
+            _root.addHandler(_file_handler)
         logger.info(
-            f"[Logging] Normalized to queue-only handlers: kept={len(_queue_handlers)} "
-            f"removed={len(_handlers) - len(_queue_handlers)} (file written by parent process)"
+            f"[Logging] Normalized to queue+file handlers: kept={len(_queue_handlers)} "
+            f"removed={len(_handlers) - len(_queue_handlers)} log_file={_LOG_FILE}"
         )
     else:
         # Local non-queue path (dev/direct run): ensure at least one stream handler exists.
@@ -1639,8 +1646,38 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                     # fire another nudge cycle — up to _MAX_NUDGE_CYCLES total.
                     _MAX_NUDGE_CYCLES = 3
                     for _cycle in range(_MAX_NUDGE_CYCLES):
-                        # Initial delay before first nudge; shorter for re-nudges
-                        await asyncio.sleep(_NEXT_QUESTION_NUDGE_SEC_DEFAULT if _cycle == 0 else 1.8)
+                        if _cycle == 0:
+                            # First nudge: poll for agent speech instead of a fixed sleep.
+                            # A fixed short sleep (1.8s) fires while the agent is mid-sentence
+                            # on a natural transition → cancels it mid-word → participant hears
+                            # two partial questions back-to-back.
+                            # Instead: wait until the agent either commits speech or times out.
+                            _pre_nudge_speech_key = last_agent_speech_key
+                            _max_ticks = max(10, int(_NEXT_QUESTION_NUDGE_SEC_DEFAULT / 0.5))
+                            for _tick in range(_max_ticks):
+                                await asyncio.sleep(0.5)
+                                if cleanup_started or current_question != answered_q:
+                                    return  # Naturally transitioned — done
+                                if last_agent_speech_key != _pre_nudge_speech_key:
+                                    # Agent committed new speech — give question-detector 0.6s
+                                    await asyncio.sleep(0.6)
+                                    if cleanup_started or current_question != answered_q:
+                                        return  # Speech was Q3 → tracker updated → done
+                                    # Agent spoke but stayed on same question (follow-up) → nudge
+                                    logger.info(
+                                        f"[FlowGuard] Q{answered_q}: agent spoke but stayed "
+                                        f"on same question after {(_tick+1)*0.5:.1f}s — nudging"
+                                    )
+                                    break
+                            else:
+                                # Timed out — agent never spoke, clearly stuck
+                                logger.info(
+                                    f"[FlowGuard] Q{answered_q}: agent silent for "
+                                    f"{_max_ticks*0.5:.1f}s — nudging"
+                                )
+                        else:
+                            # Cycles 2/3: agent already got a nudge and responded; short delay
+                            await asyncio.sleep(2.0)
                         if cleanup_started or current_question != answered_q:
                             return
                         if answered_q not in questions_with_user_response:
@@ -2768,19 +2805,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
 
 
 if __name__ == "__main__":
-    # Add FileHandler to the parent (worker-manager) process root logger ONCE.
-    # In LiveKit subprocess mode, job subprocesses forward logs via IPC to this
-    # process, which writes them here — eliminating the per-subprocess FileHandler
-    # that caused 2x duplication in /tmp/convo-agent.log.
-    _startup_abs_log = os.path.abspath(_LOG_FILE)
-    if not any(
-        isinstance(_h, logging.FileHandler)
-        and os.path.abspath(getattr(_h, "baseFilename", "")) == _startup_abs_log
-        for _h in logging.getLogger().handlers
-    ):
-        _startup_fh = logging.FileHandler(_LOG_FILE, mode="a")
-        _startup_fh.setFormatter(logging.Formatter(_log_fmt))
-        logging.getLogger().addHandler(_startup_fh)
     logger.info("[Startup] Convo backend worker booting (mode=dev/cli). Waiting for LiveKit job dispatch...")
     cli.run_app(
         WorkerOptions(
