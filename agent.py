@@ -489,12 +489,19 @@ async def entrypoint(ctx: JobContext):
             if _h not in _queue_handlers:
                 _root.removeHandler(_h)
         # Re-add a FileHandler so /tmp/convo-agent.log is always written locally.
-        # The queue handler forwards to the parent process (Render stdout); the file
-        # handler is for local tail -f debugging. They write to different destinations
-        # so there is no duplication.
-        _file_handler = logging.FileHandler(_LOG_FILE, mode="a")
-        _file_handler.setFormatter(logging.Formatter(_log_fmt))
-        _root.addHandler(_file_handler)
+        # Guard: only add if no FileHandler for this path already exists (prevents
+        # double-writes when two processes share the same log file or normalization
+        # runs more than once in a process).
+        _abs_log = os.path.abspath(_LOG_FILE)
+        _already_has_fh = any(
+            isinstance(_h2, logging.FileHandler)
+            and os.path.abspath(getattr(_h2, "baseFilename", "")) == _abs_log
+            for _h2 in _root.handlers
+        )
+        if not _already_has_fh:
+            _file_handler = logging.FileHandler(_LOG_FILE, mode="a")
+            _file_handler.setFormatter(logging.Formatter(_log_fmt))
+            _root.addHandler(_file_handler)
         logger.info(
             f"[Logging] Normalized to queue+file handlers: kept={len(_queue_handlers)} "
             f"removed={len(_handlers) - len(_queue_handlers)} log_file={_LOG_FILE}"
@@ -533,7 +540,26 @@ async def entrypoint(ctx: JobContext):
     # Ensure heavy models are preloaded without blocking LiveKit's event loop
     await warmup_models()
     await ctx.connect(auto_subscribe=AutoSubscribe.AUDIO_ONLY)
-    
+
+    # Duplicate-agent guard: if another process is already handling this exact room
+    # (e.g. LiveKit dispatched the job twice, or two workers are running), the second
+    # process must exit immediately. We use a per-room non-blocking exclusive file lock.
+    import fcntl as _fcntl
+    _room_lock_path = f"/tmp/convo-room-{ctx.room.name[-60:].replace('/', '_')}.lock"
+    _room_lock_file = None
+    try:
+        _room_lock_file = open(_room_lock_path, "w")
+        _fcntl.flock(_room_lock_file, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        logger.info(f"[Entrypoint] Room lock acquired: {_room_lock_path}")
+    except OSError:
+        logger.warning(
+            f"[Entrypoint] Another process is already handling room {ctx.room.name} "
+            f"— exiting duplicate agent to prevent interview interference"
+        )
+        if _room_lock_file:
+            _room_lock_file.close()
+        return
+
     # Track if we need to cleanup at the entrypoint level
     entrypoint_cleanup_done = False
 
@@ -639,6 +665,16 @@ async def entrypoint(ctx: JobContext):
                 entrypoint_cleanup_done = True
 
     logger.info("agent started")
+
+    # Release room lock when the interview ends so the lock file is cleaned up.
+    if _room_lock_file:
+        try:
+            import fcntl as _fcntl
+            _fcntl.flock(_room_lock_file, _fcntl.LOCK_UN)
+            _room_lock_file.close()
+            os.remove(_room_lock_path)
+        except Exception:
+            pass
 
 
 async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipant, egress_start_ms: int):
