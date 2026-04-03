@@ -1515,21 +1515,35 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
                 """If the model stays on the same question after an answer, nudge it forward."""
                 try:
                     # SmartSkip already issued a response.create() for this question.
-                    # Give it a 12-second window to actually transition — if the agent
-                    # successfully moves to the next question we bail; if it's still
-                    # stuck (e.g. produced a follow-up instead of Q2), fall through
-                    # and nudge anyway.
+                    # Rather than a fixed delay, poll for the agent's next speech event:
+                    # - If agent speaks and question transitioned → no nudge needed
+                    # - If agent speaks but still on same question (follow-up) → nudge immediately
+                    # - Falls back to a 15s hard cap if agent never speaks
                     if answered_q in smart_skip_retriggered_for_question:
-                        await asyncio.sleep(12.0)
-                        if cleanup_started:
-                            return
-                        if current_question != answered_q:
-                            logger.debug(f"[FlowGuard] SmartSkip successfully transitioned Q{answered_q} — nudge not needed")
-                            return
-                        logger.info(
-                            f"[FlowGuard] SmartSkip retrigger for Q{answered_q} didn't transition after 12s "
-                            f"— proceeding with nudge"
-                        )
+                        _speech_key_snapshot = last_agent_speech_key
+                        for _tick in range(30):  # 30 × 0.5s = 15s hard cap
+                            await asyncio.sleep(0.5)
+                            if cleanup_started:
+                                return
+                            if current_question != answered_q:
+                                logger.debug(f"[FlowGuard] SmartSkip transitioned Q{answered_q} — nudge not needed")
+                                return
+                            if last_agent_speech_key != _speech_key_snapshot:
+                                # Agent spoke — give question detector 0.3s to process the speech
+                                await asyncio.sleep(0.3)
+                                if current_question != answered_q:
+                                    return  # transitioned, done
+                                # Agent spoke but stayed on same question — it's a follow-up, nudge now
+                                logger.info(
+                                    f"[FlowGuard] SmartSkip retrigger for Q{answered_q} produced a "
+                                    f"follow-up after {(_tick + 1) * 0.5:.1f}s — proceeding with nudge"
+                                )
+                                break
+                        else:
+                            # Hard cap reached without agent speaking
+                            if current_question != answered_q:
+                                return
+                            logger.info(f"[FlowGuard] SmartSkip retrigger for Q{answered_q} timed out (15s) — proceeding with nudge")
                     # Retry a few times so we still nudge once the current response
                     # naturally finishes, without force-cancelling it mid-turn.
                     for _attempt in range(3):
