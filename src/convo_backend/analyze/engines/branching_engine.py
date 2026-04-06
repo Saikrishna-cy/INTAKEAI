@@ -151,7 +151,14 @@ class BranchingEngine(BaseEngine):
     async def process_user_speech(self, text: str, context: InterviewContext) -> EngineResult:
         """Evaluate branching rules after participant responds."""
         if not context.branch_rules:
-            return EngineResult(engine_name=self.name, success=True, data={"no_rules": True})
+            return EngineResult(
+                engine_name=self.name,
+                success=True,
+                data={
+                    "no_rules": True,
+                    "reason": "study_has_no_branching_rules",
+                },
+            )
 
         current_q = context.current_question_index
         if current_q is None:
@@ -211,15 +218,22 @@ class BranchingEngine(BaseEngine):
         """Evaluate a single condition."""
         ct = condition.condition_type
         text_lower = user_text.lower()
+        current_q = context.current_question_index
+
+        latest_question_sentiment = None
+        if current_q is not None:
+            latest_for_question = context.question_sentiments.get(current_q, [])
+            if latest_for_question:
+                latest_question_sentiment = latest_for_question[-1]
 
         if ct == BranchConditionType.SENTIMENT_BELOW:
-            if context.current_sentiment:
-                return context.current_sentiment.score < condition.threshold
+            if latest_question_sentiment:
+                return latest_question_sentiment.score < condition.threshold
             return False
 
         elif ct == BranchConditionType.SENTIMENT_ABOVE:
-            if context.current_sentiment:
-                return context.current_sentiment.score > condition.threshold
+            if latest_question_sentiment:
+                return latest_question_sentiment.score > condition.threshold
             return False
 
         elif ct == BranchConditionType.KEYWORD_PRESENT:
@@ -235,6 +249,25 @@ class BranchingEngine(BaseEngine):
         elif ct == BranchConditionType.ANSWER_LENGTH_LONG:
             word_count = len(user_text.split())
             return word_count > int(condition.threshold) if condition.threshold > 0 else word_count > 50
+
+        elif ct == BranchConditionType.ANSWER_COMPLETENESS_BELOW:
+            if current_q is None:
+                return False
+            completeness = context.answer_completeness_scores.get(current_q, 0.0)
+            return completeness < condition.threshold
+
+        elif ct == BranchConditionType.ANSWER_COMPLETENESS_ABOVE:
+            if current_q is None:
+                return False
+            completeness = context.answer_completeness_scores.get(current_q, 0.0)
+            return completeness > condition.threshold
+
+        elif ct == BranchConditionType.SMART_SKIP_DETECTED:
+            if current_q is None:
+                return False
+            if condition.keywords:
+                return any(str(idx) in condition.keywords for idx in context.questions_skipped_by_user)
+            return bool(context.questions_skipped_by_user)
 
         elif ct == BranchConditionType.CUSTOM:
             self.logger.warning(

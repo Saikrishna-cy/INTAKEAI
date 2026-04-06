@@ -14,6 +14,13 @@ from typing import Optional, Dict, List
 from uuid import uuid4
 import requests
 from dotenv import load_dotenv
+import pytest
+
+pytest.skip(
+    "manual end-to-end dev script; requires external services and optional CLI dependencies",
+    allow_module_level=True,
+)
+
 from colorama import init, Fore, Style
 
 # Initialize colorama for colored output

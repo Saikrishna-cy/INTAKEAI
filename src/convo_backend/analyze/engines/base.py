@@ -54,6 +54,9 @@ class BranchConditionType(str, Enum):
     KEYWORD_ABSENT = "keyword_absent"
     ANSWER_LENGTH_SHORT = "answer_length_short"
     ANSWER_LENGTH_LONG = "answer_length_long"
+    ANSWER_COMPLETENESS_BELOW = "answer_completeness_below"
+    ANSWER_COMPLETENESS_ABOVE = "answer_completeness_above"
+    SMART_SKIP_DETECTED = "smart_skip_detected"
     CUSTOM = "custom"
 
 

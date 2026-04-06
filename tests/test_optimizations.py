@@ -15,7 +15,7 @@ def test_singleton_memory():
     """Test that singleton pattern reduces memory usage"""
     print("\n=== Testing Singleton Memory Optimization ===")
     
-    from analyze.semantic_matching.matcher_singleton import MatcherSingleton, get_semantic_matcher
+    from convo_backend.analyze.semantic_matching.matcher_singleton import MatcherSingleton, get_semantic_matcher
     
     # Clear any existing instance
     MatcherSingleton.clear_instance()
@@ -52,7 +52,7 @@ def test_security_validations():
     """Test input validation and sanitization"""
     print("\n=== Testing Security Validations ===")
     
-    from agent_runtime.security.security_utils import (
+    from convo_backend.agent_runtime.security.security_utils import (
         validate_participant_id,
         anonymize_participant_id,
         sanitize_for_logging

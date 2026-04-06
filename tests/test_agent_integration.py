@@ -444,8 +444,8 @@ class TestAgentCleanupIntegration:
         created_tasks = []
         original_create_task = asyncio.create_task
         
-        def track_create_task(coro):
-            task = original_create_task(coro)
+        def track_create_task(coro, *args, **kwargs):
+            task = original_create_task(coro, *args, **kwargs)
             created_tasks.append(task)
             return task
             

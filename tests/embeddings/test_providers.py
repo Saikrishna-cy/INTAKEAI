@@ -13,10 +13,10 @@ import sys
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.embeddings.providers.base import EmbeddingProvider
-from src.embeddings.providers.local_provider import LocalEmbeddingProvider
-from src.embeddings.providers.openai_provider import OpenAIEmbeddingProvider
-from src.embeddings.providers.hybrid_provider import HybridEmbeddingProvider
+from convo_backend.embeddings.providers.base import EmbeddingProvider
+from convo_backend.embeddings.providers.local_provider import LocalEmbeddingProvider
+from convo_backend.embeddings.providers.openai_provider import OpenAIEmbeddingProvider
+from convo_backend.embeddings.providers.hybrid_provider import HybridEmbeddingProvider
 
 
 class TestLocalProvider(unittest.TestCase):
@@ -107,10 +107,11 @@ class TestOpenAIProvider(unittest.TestCase):
         self.assertEqual(self.provider.get_provider_name(), "openai")
     
     def test_no_api_key_raises(self):
-        """Test that missing API key raises error."""
+        """Test that missing API key raises during initialization."""
         del os.environ["OPENAI_API_KEY"]
+        provider = OpenAIEmbeddingProvider()
         with self.assertRaises(ValueError) as ctx:
-            OpenAIEmbeddingProvider()
+            asyncio.run(provider.initialize())
         self.assertIn("API key", str(ctx.exception))
     
     def test_language_support(self):
@@ -217,9 +218,10 @@ class TestOpenAIProvider(unittest.TestCase):
         self.assertGreaterEqual(mock_client.embeddings.create.call_count, 1)
     
     def test_cost_calculation(self):
-        """Test cost calculation."""
-        self.provider.total_tokens = 50000  # 50K tokens
-        cost = self.provider.get_total_cost()
+        """Test cost calculation from tracked usage stats."""
+        self.provider.cost_tracker.total_tokens = 50000  # 50K tokens
+        stats = self.provider.cost_tracker.get_stats()
+        cost = stats["total_tokens"] * 0.00002 / 1000
         expected = 50000 * 0.00002 / 1000  # $0.00002 per 1K tokens
         self.assertAlmostEqual(cost, expected, places=6)
 

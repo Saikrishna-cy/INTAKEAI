@@ -54,6 +54,14 @@ def _make_rule(
     )
 
 
+def _make_condition_rule(rule_id: str, source: int, conditions: list[BranchCondition]) -> BranchRule:
+    return BranchRule(
+        rule_id=rule_id,
+        source_question_index=source,
+        conditions=conditions,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Self-skip guard
 # ---------------------------------------------------------------------------
@@ -281,3 +289,69 @@ def test_build_instruction_combined():
     assert "Q2" in instruction
     assert "Can you clarify?" in instruction
     assert "4" in instruction
+
+
+@pytest.mark.asyncio
+async def test_sentiment_condition_uses_current_question_not_stale_previous_sentiment():
+    engine = BranchingEngine()
+    ctx = _make_context(total=4, current_q=2)
+    ctx.current_sentiment = None
+    ctx.question_sentiments[1] = []
+    ctx.question_sentiments[2] = []
+
+    from src.convo_backend.analyze.engines.base import SentimentLabel, SentimentResult
+
+    ctx.question_sentiments[1].append(
+        SentimentResult(label=SentimentLabel.NEGATIVE, score=-0.8, confidence=0.9, question_index=1)
+    )
+    ctx.current_sentiment = ctx.question_sentiments[1][-1]
+    ctx.branch_rules = [
+        _make_condition_rule(
+            "sent_below",
+            2,
+            [BranchCondition(condition_type=BranchConditionType.SENTIMENT_BELOW, threshold=-0.2)],
+        )
+    ]
+
+    result = await engine.process_user_speech("This answer is factual and plain.", ctx)
+
+    assert result.success is True
+    assert result.data["rules_triggered"] == []
+
+
+@pytest.mark.asyncio
+async def test_completeness_condition_can_trigger_branching():
+    engine = BranchingEngine()
+    ctx = _make_context(total=4, current_q=2)
+    ctx.answer_completeness_scores[2] = 0.15
+    ctx.branch_rules = [
+        _make_condition_rule(
+            "need_probe",
+            2,
+            [BranchCondition(condition_type=BranchConditionType.ANSWER_COMPLETENESS_BELOW, threshold=0.2)],
+        )
+    ]
+
+    result = await engine.process_user_speech("short answer", ctx)
+
+    assert result.success is True
+    assert result.data["rules_triggered"] == ["need_probe"]
+
+
+@pytest.mark.asyncio
+async def test_smart_skip_condition_can_trigger_branching():
+    engine = BranchingEngine()
+    ctx = _make_context(total=4, current_q=2)
+    ctx.questions_skipped_by_user.update({4})
+    ctx.branch_rules = [
+        _make_condition_rule(
+            "skip_seen",
+            2,
+            [BranchCondition(condition_type=BranchConditionType.SMART_SKIP_DETECTED)],
+        )
+    ]
+
+    result = await engine.process_user_speech("I already answered the rating earlier.", ctx)
+
+    assert result.success is True
+    assert result.data["rules_triggered"] == ["skip_seen"]

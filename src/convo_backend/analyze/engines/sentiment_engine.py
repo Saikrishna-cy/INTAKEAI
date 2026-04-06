@@ -68,6 +68,19 @@ Consider:
 
 Return ONLY the JSON object, no other text."""
 
+_POSITIVE_HINTS = {
+    "love", "great", "good", "helpful", "useful", "easy", "enjoy", "accurate",
+    "smooth", "nice", "liked", "works well", "satisfied", "appreciate",
+}
+_NEGATIVE_HINTS = {
+    "hate", "bad", "frustrating", "difficult", "confusing", "annoying", "issue",
+    "problem", "slow", "wrong", "inaccurate", "missing", "hard", "awkward",
+}
+_HEDGES = {
+    "maybe", "kind of", "sort of", "i guess", "a bit", "somewhat", "not sure",
+    "okay", "fine", "alright",
+}
+
 
 class SentimentEngine(BaseEngine):
     """Analyzes sentiment of participant utterances in real-time."""
@@ -134,6 +147,8 @@ class SentimentEngine(BaseEngine):
                 result = self._analyze_local_fallback(text)
                 used_fallback = True
 
+            result = self._normalize_sentiment_result(text, result)
+
             q_idx = await self._store_result_in_context(context, result)
 
             payload = {
@@ -158,6 +173,7 @@ class SentimentEngine(BaseEngine):
 
             try:
                 result = self._analyze_local_fallback(text)
+                result = self._normalize_sentiment_result(text, result)
                 q_idx = await self._store_result_in_context(context, result)
 
                 return EngineResult(
@@ -385,6 +401,70 @@ class SentimentEngine(BaseEngine):
             utterance_text=text[:200],
             speaker="participant",
             timestamp=time.time(),
+        )
+
+    def _normalize_sentiment_result(self, text: str, result: SentimentResult) -> SentimentResult:
+        """
+        Dampen overconfident sentiment on weak inputs and align extreme scores to
+        the actual lexical signal present in the utterance.
+        """
+        text_lower = (text or "").lower()
+        tokens = re.findall(r"\b[\w/']+\b", text_lower)
+        word_count = len(tokens)
+
+        pos_hits = sum(1 for hint in _POSITIVE_HINTS if hint in text_lower)
+        neg_hits = sum(1 for hint in _NEGATIVE_HINTS if hint in text_lower)
+        hedge_hits = sum(1 for hint in _HEDGES if hint in text_lower)
+        cue_strength = pos_hits + neg_hits
+
+        length_factor = min(1.0, word_count / 18) if word_count > 0 else 0.0
+        lexical_factor = min(1.0, cue_strength / 2) if cue_strength > 0 else 0.0
+        signal_strength = max(length_factor * 0.6 + lexical_factor * 0.4, 0.15 if word_count else 0.0)
+
+        adjusted_score = result.score
+        if cue_strength == 0:
+            # Purely factual answers should not retain strong model sentiment.
+            adjusted_score *= 0.2
+        elif word_count < 8:
+            adjusted_score *= 0.65
+
+        if hedge_hits:
+            adjusted_score *= max(0.45, 1.0 - 0.18 * hedge_hits)
+
+        if pos_hits and neg_hits:
+            adjusted_score *= 0.6
+
+        adjusted_confidence = min(result.confidence, 0.55 + signal_strength * 0.35)
+        if word_count < 8:
+            adjusted_confidence = min(adjusted_confidence, 0.72)
+        if cue_strength == 0:
+            if abs(adjusted_score) > 0.15:
+                adjusted_confidence = min(adjusted_confidence, 0.45)
+            else:
+                adjusted_confidence = min(adjusted_confidence, 0.5)
+
+        adjusted_score = max(-1.0, min(1.0, round(adjusted_score, 3)))
+        adjusted_confidence = max(0.2, min(0.98, round(adjusted_confidence, 3)))
+
+        if adjusted_score > 0.7:
+            label = SentimentLabel.VERY_POSITIVE
+        elif adjusted_score > 0.2:
+            label = SentimentLabel.POSITIVE
+        elif adjusted_score < -0.7:
+            label = SentimentLabel.VERY_NEGATIVE
+        elif adjusted_score < -0.2:
+            label = SentimentLabel.NEGATIVE
+        else:
+            label = SentimentLabel.NEUTRAL
+
+        return SentimentResult(
+            label=label,
+            score=adjusted_score,
+            confidence=adjusted_confidence,
+            utterance_text=result.utterance_text,
+            speaker=result.speaker,
+            timestamp=result.timestamp,
+            question_index=result.question_index,
         )
 
     def get_question_summary(self, context: InterviewContext, question_index: int) -> dict:

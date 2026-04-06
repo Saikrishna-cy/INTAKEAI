@@ -9,6 +9,11 @@ import sys
 import asyncio
 import time
 from typing import List, Dict
+import pytest
+
+pytestmark = pytest.mark.skip(
+    reason="manual system benchmark script; requires external providers and is not part of automated pytest coverage"
+)
 
 # Configuration for testing
 TEST_CONFIGS = [
@@ -31,7 +36,7 @@ TEST_CONFIGS = [
     }
 ]
 
-async def test_configuration(config: Dict) -> Dict:
+async def run_configuration(config: Dict) -> Dict:
     """Test a specific configuration."""
     
     # Check if we should skip
@@ -59,7 +64,7 @@ async def test_configuration(config: Dict) -> Dict:
     
     try:
         # Import and create matcher
-        from analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
+        from convo_backend.analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
         
         # Test questions (mixed languages for comprehensive test)
         questions = [
@@ -200,8 +205,8 @@ async def test_production_readiness():
     # Check 2: Import test
     print("\n2. Testing imports...")
     try:
-        from analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
-        from src.embeddings.factory import EmbeddingProviderFactory
+        from convo_backend.analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
+        from convo_backend.embeddings.factory import EmbeddingProviderFactory
         print("   ✅ All imports successful")
         checks.append(True)
     except ImportError as e:
@@ -255,7 +260,7 @@ async def main():
         print(f"\n📊 Testing: {config['name']}")
         print("-"*40)
         
-        result = await test_configuration(config)
+        result = await run_configuration(config)
         all_results.append(result)
         
         if result["status"] == "SUCCESS":

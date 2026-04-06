@@ -20,7 +20,7 @@ async def test_matcher_initialization():
     """Test the matcher initialization with timeout."""
     
     # Import the matcher function
-    from analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
+    from convo_backend.analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
     
     # Test questions
     test_questions = [

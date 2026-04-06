@@ -9,11 +9,16 @@ import sys
 import asyncio
 import time
 from typing import List, Dict
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+pytestmark = pytest.mark.skip(
+    reason="manual provider benchmark script; requires heavyweight embedding providers and optional external services"
+)
+
 # Test with different providers
-def test_provider(provider_type: str):
+def run_provider_test(provider_type: str):
     """Test with a specific provider type."""
     print(f"\n{'='*70}")
     print(f"Testing with {provider_type.upper()} provider")
@@ -23,7 +28,7 @@ def test_provider(provider_type: str):
     os.environ["EMBEDDING_PROVIDER"] = provider_type
     
     # Import after setting env var to ensure correct provider is used
-    from analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
+    from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
     
     # Test questions in multiple languages
     test_cases = [
@@ -148,8 +153,8 @@ def test_fallback():
     os.environ["EMBEDDING_PROVIDER"] = "hybrid"
     
     async def test_fallback_scenario():
-        from src.embeddings.factory import EmbeddingProviderFactory
-        from src.embeddings.config import EmbeddingConfig
+        from convo_backend.embeddings.factory import EmbeddingProviderFactory
+        from convo_backend.embeddings.config import EmbeddingConfig
         
         # Create config for hybrid (will fallback to local if no API key)
         config = EmbeddingConfig.from_env()
@@ -206,8 +211,8 @@ def compare_providers():
         os.environ["EMBEDDING_PROVIDER"] = provider_type
         
         try:
-            from src.embeddings.factory import EmbeddingProviderFactory
-            from src.embeddings.config import EmbeddingConfig
+            from convo_backend.embeddings.factory import EmbeddingProviderFactory
+            from convo_backend.embeddings.config import EmbeddingConfig
             
             config = EmbeddingConfig.from_env()
             provider = EmbeddingProviderFactory.create_provider(config)
@@ -265,14 +270,14 @@ def main():
     
     # Test local provider (should always work)
     print("\n1. Testing LOCAL provider...")
-    if not test_provider("local"):
+    if not run_provider_test("local"):
         all_passed = False
         print("⚠️ Local provider tests failed")
     
     # Test OpenAI provider (may fail if API key not set)
     print("\n2. Testing OPENAI provider...")
     try:
-        if not test_provider("openai"):
+        if not run_provider_test("openai"):
             print("⚠️ OpenAI provider tests failed (this is OK if API key not configured)")
     except Exception as e:
         print(f"⚠️ OpenAI provider not available: {e}")

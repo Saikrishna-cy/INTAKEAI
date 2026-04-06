@@ -6,10 +6,16 @@ This script simulates a connection to test the refactored agent.
 import time
 import asyncio
 import os
+import pytest
 from dotenv import load_dotenv
 from livekit import api
 
 load_dotenv(dotenv_path=".env.local")
+
+pytestmark = pytest.mark.skipif(
+    not all(os.getenv(key) for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")),
+    reason="requires LiveKit credentials and a real integration environment",
+)
 
 async def test_agent_startup():
     """Create a test room to trigger agent startup and measure timing."""

@@ -16,7 +16,7 @@ class TestSupabaseAsyncSimple(unittest.TestCase):
 
     def test_function_exists(self):
         """Test that the new function exists in the module."""
-        from storage.supabase.supabase_async import fetch_study_and_questions_with_translations_async
+        from convo_backend.storage.supabase.supabase_async import fetch_study_and_questions_with_translations_async
         
         # Just verify the function exists
         self.assertTrue(callable(fetch_study_and_questions_with_translations_async))
@@ -24,7 +24,7 @@ class TestSupabaseAsyncSimple(unittest.TestCase):
     def test_function_signature(self):
         """Test that the function has the correct signature."""
         import inspect
-        from storage.supabase.supabase_async import fetch_study_and_questions_with_translations_async
+        from convo_backend.storage.supabase.supabase_async import fetch_study_and_questions_with_translations_async
         
         sig = inspect.signature(fetch_study_and_questions_with_translations_async)
         params = list(sig.parameters.keys())

@@ -252,3 +252,58 @@ async def test_short_text_skipped():
     assert result.success is True
     assert result.data.get("skipped") is True
     assert len(ctx.sentiment_history) == 0
+
+
+@pytest.mark.asyncio
+async def test_provider_result_is_dampened_for_weak_short_positive_answer():
+    engine = SentimentEngine()
+    engine._provider = FakeProvider(
+        '{"label":"very_positive","score":0.9,"confidence":0.95}'
+    )
+    engine._initialized = True
+    ctx = _make_context(q_idx=1)
+
+    result = await engine.process_user_speech("It is okay, I guess", ctx)
+
+    assert result.success is True
+    assert result.data["score"] < 0.5
+    assert result.data["confidence"] < 0.8
+    assert result.data["label"] in {"neutral", "positive"}
+
+
+@pytest.mark.asyncio
+async def test_provider_result_remains_strong_for_clear_detailed_positive_answer():
+    engine = SentimentEngine()
+    engine._provider = FakeProvider(
+        '{"label":"very_positive","score":0.9,"confidence":0.95}'
+    )
+    engine._initialized = True
+    ctx = _make_context(q_idx=1)
+
+    result = await engine.process_user_speech(
+        "I love the chatbot because it is accurate, helpful, and makes my thesis work much easier.",
+        ctx,
+    )
+
+    assert result.success is True
+    assert result.data["score"] >= 0.65
+    assert result.data["confidence"] >= 0.75
+
+
+@pytest.mark.asyncio
+async def test_provider_result_becomes_neutral_when_no_lexical_sentiment_signal():
+    engine = SentimentEngine()
+    engine._provider = FakeProvider(
+        '{"label":"very_positive","score":0.9,"confidence":0.95}'
+    )
+    engine._initialized = True
+    ctx = _make_context(q_idx=2)
+
+    result = await engine.process_user_speech(
+        "I used the feature twice last week for my literature review.",
+        ctx,
+    )
+
+    assert result.success is True
+    assert result.data["label"] == "neutral"
+    assert abs(result.data["score"]) < 0.5

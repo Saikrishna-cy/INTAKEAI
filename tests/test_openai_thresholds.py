@@ -5,13 +5,15 @@ Test OpenAI embeddings with different threshold values to find optimal settings.
 import os
 import asyncio
 import sys
+import pytest
 
-# Set API key from command line or environment
-api_key = sys.argv[1] if len(sys.argv) > 1 else os.getenv("OPENAI_API_KEY", "")
+# Use environment only; pytest command-line args are not API keys.
+api_key = os.getenv("OPENAI_API_KEY", "")
 
-if not api_key:
-    print("Please provide OpenAI API key as argument or set OPENAI_API_KEY env var")
-    sys.exit(1)
+pytestmark = pytest.mark.skipif(
+    not api_key,
+    reason="requires a real OPENAI_API_KEY for manual threshold exploration",
+)
 
 # Add current directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -22,7 +24,7 @@ async def test_threshold_values():
     os.environ["OPENAI_API_KEY"] = api_key
     os.environ["EMBEDDING_PROVIDER"] = "openai"
     
-    from analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
+    from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
     
     # Test questions (French)
     questions = [
@@ -125,7 +127,7 @@ async def verify_optimal_threshold(threshold):
     os.environ["EMBEDDING_PROVIDER"] = "openai"
     os.environ["OPENAI_SIMILARITY_THRESHOLD"] = str(threshold)
     
-    from analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
+    from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
     
     print("\n" + "=" * 60)
     print(f"VERIFYING THRESHOLD {threshold}")

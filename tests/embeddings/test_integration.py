@@ -13,8 +13,8 @@ from unittest.mock import Mock, patch, AsyncMock
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
-from analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
+from convo_backend.analyze.semantic_matching.matcher_singleton_universal import get_semantic_matcher_enhanced_async
+from convo_backend.analyze.semantic_matching.embedding_semantic_matcher_universal import UniversalSemanticQuestionMatcher
 
 
 class TestMatcherIntegration(unittest.TestCase):
@@ -167,7 +167,7 @@ class TestMatcherIntegration(unittest.TestCase):
 class TestAgentIntegration(unittest.TestCase):
     """Test integration with the agent."""
     
-    @patch('src.matcher_singleton_universal.get_semantic_matcher_enhanced_async')
+    @patch('convo_backend.analyze.semantic_matching.matcher_singleton_universal.get_semantic_matcher_enhanced_async')
     async def test_agent_creates_matcher(self, mock_get_matcher):
         """Test that agent properly creates matcher on startup."""
         # Mock the matcher
