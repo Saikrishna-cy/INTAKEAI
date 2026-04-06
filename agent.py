@@ -798,7 +798,6 @@ async def run_multimodal_agent(ctx: JobContext, participant: rtc.RemoteParticipa
             _active_interviews.discard(_interview_key)
         return
     
-    # Validate that we got usable data before proceeding
     if not study or not questions:
         logger.error(
             f"[Startup] Missing study or questions for participant {participant_id} "
