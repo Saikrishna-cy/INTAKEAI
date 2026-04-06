@@ -123,8 +123,10 @@ async def test_actual_agent():
     
     issues = []
     
-    # Read agent.py to check implementation
-    with open('agent.py', 'r') as f:
+    # Read agent.py to check implementation — resolve relative to this test file's repo root
+    import os as _os
+    _agent_path = _os.path.join(_os.path.dirname(__file__), '..', 'agent.py')
+    with open(_agent_path, 'r') as f:
         content = f.read()
         lines = content.split('\n')
     

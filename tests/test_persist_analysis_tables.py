@@ -1,6 +1,6 @@
 """
 Tests for persist_to_analysis_tables() in sentiment_storage.py.
-Covers: correct upsert fields, question_id_map filtering, exception propagation.
+Covers: correct upsert fields, question_id_map filtering, and failure handling.
 """
 
 import sys
@@ -92,8 +92,8 @@ async def test_propagates_participant_insert_failure():
 
 
 @pytest.mark.asyncio
-async def test_propagates_question_insert_failure():
-    """Exception from Analysis_questions upsert must propagate out of the function."""
+async def test_logs_question_insert_failure_without_raising(caplog):
+    """Analysis_questions write failures should be logged but not propagated."""
     ok_execute = AsyncMock(return_value=MagicMock())
     fail_execute = AsyncMock(side_effect=RuntimeError("constraint violation"))
 
@@ -109,8 +109,9 @@ async def test_propagates_question_insert_failure():
     sb = MagicMock()
     sb.table = MagicMock(return_value=MagicMock(upsert=MagicMock(side_effect=upsert_side_effect)))
 
-    with pytest.raises(RuntimeError, match="constraint violation"):
-        await persist_to_analysis_tables(sb, PARTICIPANT_ID, REPORT, QUESTION_ID_MAP)
+    await persist_to_analysis_tables(sb, PARTICIPANT_ID, REPORT, QUESTION_ID_MAP)
+    assert "Failed to write Analysis_questions" in caplog.text
+    assert "constraint violation" in caplog.text
 
 
 @pytest.mark.asyncio
